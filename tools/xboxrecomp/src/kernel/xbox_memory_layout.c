@@ -1441,6 +1441,21 @@ void xbox_Nv2aAckBusyBits(void)
     nv2a_ack_busy_bits(0);
 }
 
+void xbox_Nv2aKickFlush(void)
+{
+    extern int nv2a_pb_exec_flip_poll(void);
+#ifdef _WIN32
+    _ReadWriteBarrier();
+    MemoryBarrier();
+    while (nv2a_pb_exec_flip_poll())
+        Sleep(0);
+#else
+    __sync_synchronize();
+    while (nv2a_pb_exec_flip_poll())
+        sched_yield();
+#endif
+}
+
 /* One word of the NV2A register file (offset from the register base), or NULL
  * before it is mapped. The pushbuffer executor writes what the GPU would when
  * it executes a command: PGRAPH state a title reads back, and DMA_GET. */

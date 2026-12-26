@@ -59,6 +59,7 @@ if(MSVC)
     target_compile_definitions(xbox_kernel PRIVATE _CRT_SECURE_NO_WARNINGS)
     set_source_files_properties(
         nv2a_pb_exec.c
+        nv2a_pb_scan.c
         nv2a_vsh_interp.c
         PROPERTIES COMPILE_OPTIONS /arch:AVX2
     )

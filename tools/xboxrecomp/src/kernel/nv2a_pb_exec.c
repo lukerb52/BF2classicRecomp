@@ -466,54 +466,85 @@ static void dump_texture_bmp(uint32_t seq);
 #define TEX_DUMP_SEQ_BASE 1000u
 #define TEX_DUMP_SEQ_MAX  40u
 
+static int16_t s_tex_use_hash[512];
+static int s_tex_use_hash_init = 0;
+static uint32_t s_last_tex_off = 0, s_last_tex_col = 0;
+static int s_last_tex_idx = -1;
+
 static void note_texture_use(void)
 {
-    int i;
-
     if (!s_gpu.texs[0].valid)
         return;
-    for (i = 0; i < s_tex_use_count; i++) {
-        if (s_tex_use[i].offset == s_gpu.texs[0].offset
-         && s_tex_use[i].color  == s_gpu.texs[0].color) {
+    uint32_t off = s_gpu.texs[0].offset;
+    uint32_t col = s_gpu.texs[0].color;
+    int i;
+
+    if (s_last_tex_idx >= 0 && s_last_tex_off == off && s_last_tex_col == col) {
+        i = s_last_tex_idx;
+        s_tex_use[i].batches++;
+        goto maybe_dump;
+    }
+
+    if (!s_tex_use_hash_init) {
+        memset(s_tex_use_hash, -1, sizeof s_tex_use_hash);
+        s_tex_use_hash_init = 1;
+    }
+    uint32_t h = ((off >> 4) ^ (col * 2654435761u)) & 511u;
+    for (uint32_t p = 0; p < 8; p++) {
+        int16_t idx = s_tex_use_hash[(h + p) & 511u];
+        if (idx < 0)
+            break;
+        if (s_tex_use[idx].offset == off && s_tex_use[idx].color == col) {
+            i = idx;
+            s_last_tex_off = off;
+            s_last_tex_col = col;
+            s_last_tex_idx = i;
             s_tex_use[i].batches++;
-            /* Dump a surface that is redrawn, every Nth time it is bound.
-             *
-             * First use alone cannot tell a decode error that is wrong in
-             * every frame from one that accumulates across them. A block
-             * transform that is wrong is wrong on its own, in the keyframe
-             * as much as anywhere; motion compensation that is wrong starts
-             * from a clean keyframe and smears further with each predicted
-             * frame after it. In a single frame the two look identical, and
-             * in a sequence they look nothing alike -- so the sequence is
-             * what has to be captured.
-             *
-             * It belongs on this side of the return: a video surface keeps
-             * one address for the whole film, so after the first frame it is
-             * only ever found here, and the first-use dump below never fires
-             * for it again. RECOMP_TEX_DUMP_EVERY=<n> sets the interval, and
-             * RECOMP_TEX_DUMP still names the files. */
-            {
-                static int every = -1;
-                static unsigned binds, seq;
-                if (every < 0) {
-                    const char *e = getenv("RECOMP_TEX_DUMP_EVERY");
-                    every = e ? atoi(e) : 0;
-                }
-                if (every > 0 && ++binds % (unsigned)every == 0
-                    && seq < TEX_DUMP_SEQ_MAX)
-                    dump_texture_bmp(TEX_DUMP_SEQ_BASE + seq++);
-            }
-            return;
+            goto maybe_dump;
+        }
+    }
+
+    for (i = 0; i < s_tex_use_count; i++) {
+        if (s_tex_use[i].offset == off && s_tex_use[i].color == col) {
+            s_last_tex_off = off;
+            s_last_tex_col = col;
+            s_last_tex_idx = i;
+            s_tex_use[i].batches++;
+            goto maybe_dump;
         }
     }
     if (s_tex_use_count < PB_EXEC_MAX_TEXTURES) {
-        s_tex_use[s_tex_use_count].offset  = s_gpu.texs[0].offset;
-        s_tex_use[s_tex_use_count].color   = s_gpu.texs[0].color;
-        s_tex_use[s_tex_use_count].width   = s_gpu.texs[0].width;
-        s_tex_use[s_tex_use_count].height  = s_gpu.texs[0].height;
-        s_tex_use[s_tex_use_count].batches = 1;
-        s_tex_use_count++;
-        dump_texture_bmp((uint32_t)s_tex_use_count - 1);
+        int slot = s_tex_use_count++;
+        s_tex_use[slot].offset  = off;
+        s_tex_use[slot].color   = col;
+        s_tex_use[slot].width   = s_gpu.texs[0].width;
+        s_tex_use[slot].height  = s_gpu.texs[0].height;
+        s_tex_use[slot].batches = 1;
+        for (uint32_t p = 0; p < 8; p++) {
+            uint32_t hs = (h + p) & 511u;
+            if (s_tex_use_hash[hs] < 0) {
+                s_tex_use_hash[hs] = (int16_t)slot;
+                break;
+            }
+        }
+        s_last_tex_off = off;
+        s_last_tex_col = col;
+        s_last_tex_idx = slot;
+        dump_texture_bmp((uint32_t)slot);
+    }
+    return;
+
+maybe_dump:
+    {
+        static int every = -1;
+        static unsigned binds, seq;
+        if (every < 0) {
+            const char *e = getenv("RECOMP_TEX_DUMP_EVERY");
+            every = e ? atoi(e) : 0;
+        }
+        if (every > 0 && ++binds % (unsigned)every == 0
+            && seq < TEX_DUMP_SEQ_MAX)
+            dump_texture_bmp(TEX_DUMP_SEQ_BASE + seq++);
     }
 }
 
@@ -2518,8 +2549,9 @@ static uint8_t *stencil_for_depth(const float *z)
 static void zbuf_clear(uint32_t flags)
 {
     float *z = zbuf_current(1), v = zclear_value();
-    if (z && s_world_backend)
-        s_world_backend->clear_depth(z, flags, v, (uint8_t)s_gpu.zstencil_clear);
+    if (z && s_world_backend &&
+        s_world_backend->clear_depth(z, flags, v, (uint8_t)s_gpu.zstencil_clear))
+        return;
     if (z && (flags & 1))
         for (size_t k = 0; k < (size_t)NV_ZBUF_W * NV_ZBUF_H; k++)
             z[k] = v;
@@ -5023,7 +5055,10 @@ static void draw_primitive(void)
         }
     }
 
-    if (getenv("RECOMP_PB_EXEC_VERBOSE")) {
+    static int s_draw_verbose = -1;
+    if (s_draw_verbose < 0)
+        s_draw_verbose = getenv("RECOMP_PB_EXEC_VERBOSE") != NULL;
+    if (s_draw_verbose) {
         static int shown;
         if (shown++ < 6) {
             fprintf(stderr, "  [GPU] prim %u, %u indices, pos attr:"
@@ -5506,6 +5541,29 @@ int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param)
         return 0;
     s_reg[(method & 0x1FFCu) / 4] = param;
     nv2a_vsh_constant_word(param);
+    return 1;
+}
+
+int nv2a_pb_exec_const_block(const uint32_t *words, uint32_t count)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *e = getenv("RECOMP_PB_CONST_FAST");
+        on = !(e && e[0] == '0');
+    }
+    if (!on || !s_exec_inited || !count)
+        return 0;
+    nv2a_vsh_constant_words_block(words, count);
+    return 1;
+}
+
+int nv2a_pb_exec_inline_block(const uint32_t *words, uint32_t count)
+{
+    if (!s_exec_inited || !count || s_gpu.inline_count + count > NV_MAX_INLINE)
+        return 0;
+    memcpy(&s_gpu.inline_buf[s_gpu.inline_count], words, (size_t)count * sizeof(uint32_t));
+    s_gpu.inline_count += count;
     return 1;
 }
 

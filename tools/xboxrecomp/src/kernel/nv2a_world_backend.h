@@ -85,7 +85,7 @@ typedef struct {
      * all color surfaces; a NULL depth selects no depth unless all_depth. */
     void (*sync)(const Nv2aWorldRegion *regions, unsigned count, const float *depth, int all_depth);
     int (*clear_color)(uint32_t *target, uint32_t argb, uint32_t mask, uint32_t width, uint32_t height);
-    void (*clear_depth)(const float *depth, uint32_t flags, float value, uint8_t stencil);
+    int (*clear_depth)(const float *depth, uint32_t flags, float value, uint8_t stencil);
     void (*clear_visibility)(void);
     /* Return 1 when the backend owns completion of this report. */
     int (*queue_visibility_report)(uint8_t *destination, uint64_t stamp, uint32_t cpu_pixels);

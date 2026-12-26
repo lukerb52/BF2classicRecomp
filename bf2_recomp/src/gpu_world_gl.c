@@ -2089,10 +2089,11 @@ static int clear_color(uint32_t *target, uint32_t argb, uint32_t mask,
     return 1;
 }
 
-static void clear_depth(const float *depth, uint32_t flags, float value, uint8_t stencil)
+static int clear_depth(const float *depth, uint32_t flags, float value, uint8_t stencil)
 {
+    int cleared = 0;
     if (world.failed || !world.inited)
-        return;
+        return 0;
     for (int i = 0; i < DEPTH_SLOTS; i++) {
         DepthSurface *s = &world.depth[i];
         if (s->host == depth && s->fbo) {
@@ -2115,8 +2116,10 @@ static void clear_depth(const float *depth, uint32_t flags, float value, uint8_t
                 glClearBufferiv(GL_STENCIL, 0, &sv);
             }
             s->dirty = 1;
+            cleared = 1;
         }
     }
+    return cleared;
 }
 
 /* ============================================================================

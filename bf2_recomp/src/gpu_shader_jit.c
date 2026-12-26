@@ -992,6 +992,12 @@ static ID3D11PixelShader *compile_ps_jit(ID3D11Device *device, const PsJitKey *k
     return ps;
 }
 
+static int s_have_ps_mru = 0;
+static CombinerConstants s_ps_mru_comb;
+static uint32_t s_ps_mru_at_en = 0;
+static uint32_t s_ps_mru_at_fn = 0;
+static ID3D11PixelShader *s_ps_mru_shader = NULL;
+
 ID3D11PixelShader *gpu_jit_get_ps(ID3D11Device *device,
                                   const CombinerConstants *combiner,
                                   uint32_t alpha_test_enable,
@@ -1001,6 +1007,14 @@ ID3D11PixelShader *gpu_jit_get_ps(ID3D11Device *device,
         return NULL;
 
     shader_cache_ensure_loaded(device);
+
+    uint32_t at_en = alpha_test_enable ? 1u : 0u;
+    uint32_t at_fn = at_en ? alpha_func : 0u;
+    if (s_have_ps_mru && s_ps_mru_at_en == at_en && s_ps_mru_at_fn == at_fn &&
+        memcmp(&s_ps_mru_comb, combiner, sizeof(CombinerConstants)) == 0) {
+        s_ps_hits++;
+        return s_ps_mru_shader;
+    }
 
     PsJitKey key;
     memset(&key, 0, sizeof key);
@@ -1022,8 +1036,8 @@ ID3D11PixelShader *gpu_jit_get_ps(ID3D11Device *device,
     key.config[1] = combiner->config[1] & 0xFFFFFu;
     key.config[2] = combiner->config[2];
     key.config[3] = combiner->config[3];
-    if (alpha_test_enable && alpha_func >= 0x200u && alpha_func <= 0x206u)
-        key.alpha_func = alpha_func;
+    if (at_en && at_fn >= 0x200u && at_fn <= 0x206u)
+        key.alpha_func = at_fn;
 
     uint64_t h = hash_u32_slice(14695981039346656037ULL, (const uint32_t *)&key, sizeof(key) / 4);
     unsigned slot = (unsigned)(h & (PS_CACHE_BUCKETS - 1));
@@ -1041,10 +1055,20 @@ ID3D11PixelShader *gpu_jit_get_ps(ID3D11Device *device,
             e->key = key;
             e->shader = ps;
             s_ps_count++;
+            s_ps_mru_comb = *combiner;
+            s_ps_mru_at_en = at_en;
+            s_ps_mru_at_fn = at_fn;
+            s_ps_mru_shader = ps;
+            s_have_ps_mru = 1;
             return ps;
         }
         if (e->hash == h && memcmp(&e->key, &key, sizeof key) == 0) {
             s_ps_hits++;
+            s_ps_mru_comb = *combiner;
+            s_ps_mru_at_en = at_en;
+            s_ps_mru_at_fn = at_fn;
+            s_ps_mru_shader = e->shader;
+            s_have_ps_mru = 1;
             return e->shader;
         }
     }

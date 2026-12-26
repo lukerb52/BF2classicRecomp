@@ -3111,6 +3111,8 @@ loc_0042A099: ;
  * CC: cdecl, 0 params, returns int_or_void
  * Frame: fpo_leaf
  */
+extern void xbox_Nv2aKickFlush(void);
+
 void sub_0042A0A0(void)
 {
     int _flags = 0; /* fallback flag var */
@@ -3128,12 +3130,10 @@ loc_0042A0A0: ;
     ecx = ecx | 0x10000;
     _fa = (uint32_t)(ecx) & 0xFFFFFFFFu; _fas = (int32_t)(int32_t)(_fa); /* or result */
     MEM32(eax + 0x100410) = ecx;
-
-loc_0042A0C0: ;
-    _fa = (uint32_t)(MEM32(eax + 0x100410)) & 0xFFFFFFFFu; _fb = (uint32_t)(0x10000) & 0xFFFFFFFFu;
-    _fas = (int32_t)(int32_t)(_fa); _fbs = (int32_t)(int32_t)(_fb); /* test MEM32(eax + 0x100410), 0x10000 (32-bit) */
-    _cf = 0; /* nothing borrows from zero */
-    if (TEST_NZ(_fa, _fb)) goto loc_0042A0C0; /* jne: not equal / not zero */
+    xbox_Nv2aKickFlush();
+    ecx = MEM32(eax + 0x100410) & ~0x10000u;
+    MEM32(eax + 0x100410) = ecx;
+    _fa = 0u; _fb = 0x10000u; _fas = 0; _fbs = 0x10000; _cf = 0;
 
 loc_0042A0CC: ;
     g_eflags = (g_eflags & ~0x8C5u) | ((CMP_B(_fa & _fb, 0)) ? 0x1u : 0u) | ((RECOMP_PARITY8((_fa) & (_fb))) ? 0x4u : 0u) | ((TEST_Z(_fa, _fb)) ? 0x40u : 0u) | ((TEST_S(_fas, _fbs)) ? 0x80u : 0u) | (((0 != 0)) ? 0x800u : 0u); /* flags across call boundary */

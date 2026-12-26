@@ -318,7 +318,8 @@ static void pb_consume(const uint8_t *mem, uint32_t put, uint32_t *words)
             if (run) {
                 nv2a_pb_exec_index16_block(
                     (const uint32_t *)(mem + (0x80000000u | s_get)), run);
-                note_count(s_pend_subch, m, run);
+                if (s_scan_enabled)
+                    note_count(s_pend_subch, m, run);
                 s_get = (s_get + run * 4) & PB_PHYS_MASK;
                 s_pend_i += run;
                 s_pend_left -= run;
@@ -327,11 +328,55 @@ static void pb_consume(const uint8_t *mem, uint32_t put, uint32_t *words)
             }
         }
 
-        note(s_pend_subch, m);
-        /* Same walk, two consumers: the survey counts, the executor
-         * acts. Keeping them on one decode means they can never
-         * disagree about what the stream said. */
-        if (s_exec_enabled)
+        if (s_exec_enabled && s_pend_subch == 0 && m >= 0x0B80u && m < 0x0C00u) {
+            extern int nv2a_pb_exec_const_block(const uint32_t *, uint32_t);
+            uint32_t run = s_pend_left;
+            uint32_t before_put = put >= s_get ? (put - s_get) / 4
+                                               : (PB_RAM_BYTES - s_get) / 4;
+            uint32_t before_wrap = (PB_RAM_BYTES - s_get) / 4;
+            if (run > before_put) run = before_put;
+            if (run > before_wrap) run = before_wrap;
+            if (!s_pend_noninc) {
+                uint32_t before_end = (0x0C00u - m) / 4;
+                if (run > before_end) run = before_end;
+            }
+            if (run > 1 && nv2a_pb_exec_const_block(
+                    (const uint32_t *)(mem + (0x80000000u | s_get)), run)) {
+                if (s_scan_enabled)
+                    note_count(s_pend_subch, m, run);
+                s_get = (s_get + run * 4) & PB_PHYS_MASK;
+                s_pend_i += run;
+                s_pend_left -= run;
+                *words += run;
+                continue;
+            }
+        }
+
+        if (s_exec_enabled && s_pend_noninc && s_pend_subch == 0 && m == 0x1818u) {
+            extern int nv2a_pb_exec_inline_block(const uint32_t *, uint32_t);
+            uint32_t run = s_pend_left;
+            uint32_t before_put = put >= s_get ? (put - s_get) / 4
+                                               : (PB_RAM_BYTES - s_get) / 4;
+            uint32_t before_wrap = (PB_RAM_BYTES - s_get) / 4;
+            if (run > before_put) run = before_put;
+            if (run > before_wrap) run = before_wrap;
+            if (run > 1 && nv2a_pb_exec_inline_block(
+                    (const uint32_t *)(mem + (0x80000000u | s_get)), run)) {
+                if (s_scan_enabled)
+                    note_count(s_pend_subch, m, run);
+                s_get = (s_get + run * 4) & PB_PHYS_MASK;
+                s_pend_i += run;
+                s_pend_left -= run;
+                *words += run;
+                continue;
+            }
+        }
+
+        if (s_scan_enabled)
+            note(s_pend_subch, m);
+        /* Fast skip pure zero NO_OPERATION (0x0100 param==0) and WAIT_FOR_IDLE (0x0110).
+         * Never skip 0x0100 with param!=0 because it carries software fence 5 and flip swaps. */
+        if (s_exec_enabled && !(s_pend_subch == 0 && ((m == 0x0100u && param == 0u) || m == 0x0110u)))
             exec_word(s_pend_subch, m, param);
         s_get = (s_get + 4) & PB_PHYS_MASK;
         s_pend_i++;

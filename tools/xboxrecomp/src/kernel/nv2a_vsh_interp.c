@@ -209,6 +209,28 @@ void nv2a_vsh_constant_word(uint32_t word)
     }
 }
 
+void nv2a_vsh_constant_words_block(const uint32_t *words, uint32_t count)
+{
+    if (!count)
+        return;
+    if (vsh_dump_enabled()) {
+        for (uint32_t i = 0; i < count; i++)
+            nv2a_vsh_constant_word(words[i]);
+        return;
+    }
+    uint32_t pos = s_const_load * 4u + s_const_word;
+    const uint32_t cap = NV2A_VSH_CONSTANTS * 4u;
+    if (pos < cap) {
+        uint32_t avail = cap - pos;
+        uint32_t copy_n = count < avail ? count : avail;
+        memcpy((uint32_t *)&s_const[0][0] + pos, words, (size_t)copy_n * sizeof(uint32_t));
+        s_const_revision++;
+    }
+    uint32_t end_pos = pos + count;
+    s_const_load = end_pos >> 2;
+    s_const_word = end_pos & 3u;
+}
+
 void nv2a_vsh_set_constant(uint32_t index, const float v[4])
 {
     if (index < NV2A_VSH_CONSTANTS) {
