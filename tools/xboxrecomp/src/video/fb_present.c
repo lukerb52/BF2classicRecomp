@@ -834,19 +834,25 @@ static DWORD WINAPI fb_thread(LPVOID unused)
              * double buffering those are different buffers, and measuring
              * progress from the executor's dump reports a blank screen while
              * the window is showing the title's logo. Ask the window. */
-            const char *dump = getenv("RECOMP_FB_DUMP");
-            const char *every = getenv("RECOMP_FB_WINDOW_DUMP_EVERY");
+            static int s_dump_init;
+            static const char *s_dump;
+            static int s_period;
             static int frames;
-            int period = every ? atoi(every) : 0;
+            if (!s_dump_init) {
+                s_dump = getenv("RECOMP_FB_DUMP");
+                const char *every = getenv("RECOMP_FB_WINDOW_DUMP_EVERY");
+                s_period = every ? atoi(every) : 0;
+                s_dump_init = 1;
+            }
             frames++;
-            if (dump && period > 0) {
-                if (frames % period == 0)
-                    xbox_FramebufferDumpBmp(dump);
-            } else if (dump && frames == 600) {
-                xbox_FramebufferDumpBmp(dump);
+            if (s_dump && s_period > 0) {
+                if (frames % s_period == 0)
+                    xbox_FramebufferDumpBmp(s_dump);
+            } else if (s_dump && frames == 600) {
+                xbox_FramebufferDumpBmp(s_dump);
             }
         }
-        {
+        if (!s_direct_present_active) {
             static DWORD t0;
             static LONG f0;
             DWORD now = GetTickCount();

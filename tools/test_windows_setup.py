@@ -69,25 +69,28 @@ class WindowsSetupTests(unittest.TestCase):
         self.assertGreater(hw["screen_h"], 0)
 
     def test_recommend_settings_tiers(self):
-        # i5-6200U + GeForce 940M -> PERFORMANCE
+        # i5-6200U + GeForce 940M -> PERFORMANCE HD (2x exact, 16x AF)
         rec_940m = windows_setup.recommend_settings({
             "cpu_cores": 2, "cpu_threads": 4,
             "primary_gpu": "NVIDIA GeForce 940M", "primary_vram_mb": 2010,
             "primary_is_discrete": True, "screen_w": 1920, "screen_h": 1080,
         })
         self.assertEqual(rec_940m["tier"], "PERFORMANCE")
-        self.assertEqual(rec_940m["settings"]["res_scale"], 1)
-        self.assertEqual(rec_940m["settings"]["occlusion_mode"], "conservative")
+        self.assertEqual(rec_940m["settings"]["res_scale"], 2)
+        self.assertEqual(rec_940m["settings"]["occlusion_mode"], "exact")
+        self.assertEqual(rec_940m["settings"]["anisotropy"], 16)
         self.assertEqual(rec_940m["settings"]["fps_limit"], 60)
         self.assertEqual(rec_940m["settings"]["audio_buffer_count"], 12)
 
-        # Integrated Intel UHD 620 -> PERFORMANCE
+        # Integrated Intel UHD 620 -> PERFORMANCE (1x exact)
         rec_igpu = windows_setup.recommend_settings({
             "cpu_cores": 4, "cpu_threads": 8,
             "primary_gpu": "Intel(R) UHD Graphics 620", "primary_vram_mb": 128,
             "primary_is_discrete": False, "screen_w": 1366, "screen_h": 768,
         })
         self.assertEqual(rec_igpu["tier"], "PERFORMANCE")
+        self.assertEqual(rec_igpu["settings"]["res_scale"], 1)
+        self.assertEqual(rec_igpu["settings"]["occlusion_mode"], "exact")
 
         # GTX 1650 4 GB -> BALANCED
         rec_bal = windows_setup.recommend_settings({

@@ -1,11 +1,13 @@
-Battlefront II (2005) for Windows - v0.1.0
+Battlefront II (2005) for Windows - v0.1.1
 =========================================
 
 1. Extract the entire ZIP into a folder you can write to.
 2. Open Play Battlefront II.exe.
 3. On first launch, the tactical launcher detects your CPU, GPU, VRAM, RAM, and
    display refresh rate and automatically applies the best settings profile in
-   bf2_recomp.ini (you can adjust settings or re-run Auto-Tune anytime).
+   bf2_recomp.ini (2x 1280x960 HD exact occlusion with 16x AF on 2 GB dGPUs,
+   plus true 16:9 1920x1080 FHD at 3x scale for higher-end GPUs; you can adjust
+   settings or re-run Auto-Tune anytime).
 4. Choose your original Xbox Battlefront II (2005 Rev 1) ISO or the folder
    containing default.xbe, Data, and media. Setup needs roughly 3.5 GiB free.
 5. Click PLAY BATTLEFRONT II to launch!

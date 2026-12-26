@@ -818,7 +818,7 @@ static const OverlayBatch *build_overlay_batch(uint32_t screen_w, uint32_t scree
     overlay_draw_rect(b, mx + 1.0f, my + 43.0f, mw - 2.0f, 1.0f, COL_CYAN_DIM);
 
     overlay_draw_text_shadow(b, mx + 16.0f, my + 9.0f, 1.25f, "STAR WARS: BATTLEFRONT II", COL_TEXT_HI, COL_SHADOW);
-    overlay_draw_text(b, mx + 16.0f, my + 27.0f, 0.85f, "TACTICAL SYSTEM HUD  //  RECOMP v0.1.0", COL_CYAN_BRIGHT);
+    overlay_draw_text(b, mx + 16.0f, my + 27.0f, 0.85f, "TACTICAL SYSTEM HUD  //  RECOMP v0.1.1", COL_CYAN_BRIGHT);
 
     /* Live FPS Pill inside Header */
     {
@@ -896,9 +896,14 @@ static const OverlayBatch *build_overlay_batch(uint32_t screen_w, uint32_t scree
                 char vbuf[64];
                 uint32_t vcol = COL_CYAN_BRIGHT;
                 if (r == 0) {
-                    snprintf(vbuf, sizeof(vbuf), "%dx (%s)%s", c->res_scale,
-                             c->res_scale == 1 ? "640x480" : c->res_scale == 2 ? "1280x960" :
-                             c->res_scale == 3 ? "1920x1440" : "2560x1920",
+                    int is_169 = (strcmp(c->aspect, "16:9") == 0 ||
+                                  strcmp(c->aspect, "widescreen") == 0 ||
+                                  strcmp(c->aspect, "16/9") == 0);
+                    const char *rlabel = c->res_scale == 1 ? "640x480" :
+                                         c->res_scale == 2 ? "1280x960" :
+                                         c->res_scale == 3 ? (is_169 ? "1920x1080 FHD" : "1920x1440") :
+                                         "2560x1920";
+                    snprintf(vbuf, sizeof(vbuf), "%dx (%s)%s", c->res_scale, rlabel,
                              (c->res_scale != (int)boot_res_scale) ? " [RESTART]" : "");
                     if (c->res_scale != (int)boot_res_scale) vcol = COL_AMBER;
                 } else if (r == 1) {
@@ -1040,7 +1045,12 @@ static const OverlayBatch *build_overlay_batch(uint32_t screen_w, uint32_t scree
 #endif
         snprintf(d1, sizeof(d1), "GPU:  %s", adapter[0] ? adapter : "Hardware GPU");
         snprintf(d2, sizeof(d2), "API:  %s", api);
-        snprintf(d3, sizeof(d3), "INT:  %ux (%ux%u)", boot_res_scale, 640u * boot_res_scale, 480u * boot_res_scale);
+        int is_169 = (strcmp(c->aspect, "16:9") == 0 ||
+                      strcmp(c->aspect, "widescreen") == 0 ||
+                      strcmp(c->aspect, "16/9") == 0);
+        uint32_t int_w = 640u * boot_res_scale;
+        uint32_t int_h = (boot_res_scale == 3u && is_169) ? 1080u : (480u * boot_res_scale);
+        snprintf(d3, sizeof(d3), "INT:  %ux (%ux%u)", boot_res_scale, int_w, int_h);
         snprintf(d4, sizeof(d4), "OUT:  %ux%u  |  %s", screen_w, screen_h, c->cas ? "CAS ON" : "LINEAR");
         snprintf(d5, sizeof(d5), "CULL: %s  |  APU: %d%% %s",
                  c->occlusion_fast ? "FAST" : "EXACT",
