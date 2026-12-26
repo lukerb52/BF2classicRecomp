@@ -678,13 +678,19 @@ static DWORD WINAPI fb_thread(LPVOID unused)
     (void)unused;
 
     {
-        WNDCLASSA wc;
+        WNDCLASSEXA wc;
         memset(&wc, 0, sizeof(wc));
+        wc.cbSize        = sizeof(wc);
         wc.lpfnWndProc   = fb_wndproc;
         wc.hInstance     = GetModuleHandleA(NULL);
         wc.hCursor       = LoadCursorA(NULL, IDC_ARROW);
+        wc.hIcon         = (HICON)LoadImageA(wc.hInstance, MAKEINTRESOURCEA(101), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE);
+        if (!wc.hIcon) wc.hIcon = LoadIconA(NULL, IDI_APPLICATION);
+        wc.hIconSm       = (HICON)LoadImageA(wc.hInstance, MAKEINTRESOURCEA(101), IMAGE_ICON,
+                                             GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+        if (!wc.hIconSm) wc.hIconSm = wc.hIcon;
         wc.lpszClassName = "XboxRecompFramebuffer";
-        RegisterClassA(&wc);
+        RegisterClassExA(&wc);
     }
     {
         /* RECOMP_WINDOW_SCALE (1-8, default 2, as in the SDL window): the

@@ -30,6 +30,7 @@ def make_release(runtime, vc_runtime, version, output):
     verify_amd64(runtime)
     verify_amd64(vc_runtime)
     xboxrecomp = ROOT / "tools/xboxrecomp"
+    icon_path = ROOT / "bf2_recomp/assets/bf2_recomp.ico"
     python_path = Path(sys.base_prefix)
     pyinstaller = distribution("pyinstaller")
     pyinstaller_license = next(item for item in pyinstaller.files if item.name == "COPYING.txt")
@@ -38,13 +39,16 @@ def make_release(runtime, vc_runtime, version, output):
     package = output / f"BF2classicRecomp-{version}-Windows-x64.zip"
     with TemporaryDirectory(prefix=".pack-", dir=output) as temp:
         work = Path(temp)
-        subprocess.run([
+        pyi_cmd = [
             sys.executable, "-m", "PyInstaller", "--onefile", "--windowed",
             "--noupx", "--noconfirm", "--name", STARTER,
             "--specpath", str(work), "--workpath", str(work / "build"),
             "--distpath", str(work / "bin"), "--paths", str(ROOT),
-            str(ROOT / "tools/windows_setup.py"),
-        ], cwd=ROOT, check=True)
+        ]
+        if icon_path.is_file():
+            pyi_cmd.extend(["--icon", str(icon_path), "--add-data", f"{icon_path};."])
+        pyi_cmd.append(str(ROOT / "tools/windows_setup.py"))
+        subprocess.run(pyi_cmd, cwd=ROOT, check=True)
         starter = work / "bin" / f"{STARTER}.exe"
         verify_amd64(starter)
         contents = {
@@ -61,6 +65,8 @@ def make_release(runtime, vc_runtime, version, output):
             "licenses/Tcl-Tk.txt": next((python_path / "tcl").glob("tk*/demos/license.terms")),
             "licenses/PyInstaller.txt": pyinstaller.locate_file(pyinstaller_license),
         }
+        if icon_path.is_file():
+            contents["bf2_recomp.ico"] = icon_path
         staged = work / "release.zip"
         with ZipFile(staged, "w", compression=ZIP_DEFLATED, compresslevel=6) as archive:
             for name, source in contents.items():

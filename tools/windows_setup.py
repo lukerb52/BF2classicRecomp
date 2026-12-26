@@ -752,6 +752,20 @@ def _make_button(parent, text, command, bg=BG_CTRL, fg=FG_HI, hover_bg=BG_CTRL_H
     return btn
 
 
+def _resolve_icon_path(install):
+    candidates = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "bf2_recomp.ico")
+    if install:
+        candidates.append(Path(install) / "bf2_recomp.ico")
+    candidates.append(Path(__file__).resolve().parents[1] / "bf2_recomp" / "assets" / "bf2_recomp.ico")
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def player_setup(install, quick_launch=False):
     if not (install / RUNTIME).is_file():
         root = tk.Tk()
@@ -792,7 +806,13 @@ def player_setup(install, quick_launch=False):
             ensure_high_perf_gpu_preference(install, hw)
 
     root = tk.Tk()
-    root.title(f"Star Wars: Battlefront II — Launcher ({APP_VERSION})")
+    ico_path = _resolve_icon_path(install)
+    if ico_path is not None:
+        try:
+            root.iconbitmap(default=str(ico_path))
+        except tk.TclError:
+            pass
+    root.title(f"Star Wars: Battlefront II (Recomp) — Launcher ({APP_VERSION})")
     root.configure(bg=BG_ROOT)
     root.resizable(False, False)
 

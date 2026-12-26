@@ -36,6 +36,7 @@ set(GAME_SOURCES
 )
 if(WIN32)
     list(APPEND GAME_SOURCES
+        src/bf2_recomp.rc
         src/gpu_resolve.c
         src/gpu_shader_jit.c
         src/gpu_world.c
