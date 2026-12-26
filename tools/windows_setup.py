@@ -4,10 +4,12 @@ import argparse
 import ctypes
 from ctypes import wintypes
 from hashlib import file_digest, sha256
+import json
 import ntpath
 import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
+import re
 import shutil
 import struct
 import subprocess
@@ -16,6 +18,10 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
 
 from tools.xboxrecomp.tools.xiso.xdvdfs import Xiso, XisoError
 
@@ -25,7 +31,26 @@ DISC_FILES = ("default.xbe", "dashupdate.xbe", "downloader.xbe", "update.xbe")
 DISC_DIRECTORIES = ("Data", "media")
 RUNTIME = "swbf2_recomp.exe"
 XBE_SIZE = 5132288
-APP_VERSION = "v0.1.2"
+APP_VERSION = "v0.1.3"
+GITHUB_REPO = "sageajnz-create/BF2classicRecomp"
+RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+ALLOWED_UPDATE_HOSTS = (
+    "api.github.com",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+)
+UPDATE_TIMEOUT_SEC = 8
+DOWNLOAD_TIMEOUT_SEC = 30
+UPDATE_STAGING_DIR = ".update-staging"
+UPDATE_SCRIPT_NAME = ".update-apply.cmd"
+PROTECTED_USER_PATHS = (
+    "bf2_recomp.ini",
+    "game_files",
+    "saves",
+    "bf2_shader_cache.bin",
+    "auto-tune.txt",
+)
 
 # Matching Star Wars Tactical Holo-HUD Palette
 BG_ROOT = "#070B12"
@@ -715,6 +740,299 @@ def run_game(install):
         )
 
 
+# ---------------------------------------------------------------------------
+# Auto-Update Engine (pure Python stdlib, HTTPS + SHA-256 verified)
+# ---------------------------------------------------------------------------
+
+_VERSION_RE = re.compile(r"^[vV]?(\d+)\.(\d+)\.(\d+)(?:[-.]([0-9A-Za-z.-]+))?$")
+_SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
+_PROTECTED_CASEFOLD = frozenset(name.casefold() for name in PROTECTED_USER_PATHS)
+
+
+def parse_version(tag):
+    """Parse a release tag like 'v0.1.3' or 'v0.1.0-preview.7' for comparison."""
+    if not isinstance(tag, str):
+        return None
+    match = _VERSION_RE.match(tag.strip())
+    if not match:
+        return None
+    major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    prerelease = match.group(4) or ""
+    return ((major, minor, patch), 0 if prerelease else 1, prerelease)
+
+
+def is_newer_version(remote_tag, local_tag=APP_VERSION):
+    """Return True if remote_tag represents a strictly newer version than local_tag."""
+    remote = parse_version(remote_tag)
+    local = parse_version(local_tag)
+    if remote is None or local is None:
+        return False
+    return remote > local
+
+
+def _validate_update_url(url):
+    if not isinstance(url, str):
+        raise SetupError("Invalid update URL.")
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme.lower() != "https" or not host:
+        raise SetupError(f"Blocked non-HTTPS update URL: {url}")
+    if host not in ALLOWED_UPDATE_HOSTS and not (
+        host.endswith(".githubusercontent.com") or host.endswith(".github.com")
+    ):
+        raise SetupError(f"Blocked untrusted update host: {host}")
+    return url
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _validate_update_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_update_url(url, headers=None, timeout=UPDATE_TIMEOUT_SEC):
+    _validate_update_url(url)
+    req_headers = {"User-Agent": f"BF2classicRecomp/{APP_VERSION}"}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, headers=req_headers)
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    return opener.open(req, timeout=timeout)
+
+
+def fetch_latest_release(repo=GITHUB_REPO, current_version=APP_VERSION, timeout=UPDATE_TIMEOUT_SEC):
+    """Check GitHub Releases for a newer Windows x64 build. Returns metadata dict or None."""
+    api_url = f"https://api.github.com/repos/{repo}/releases/latest"
+    with _open_update_url(api_url, headers={"Accept": "application/vnd.github+json"}, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+
+    if not isinstance(data, dict) or data.get("draft") or data.get("prerelease"):
+        return None
+
+    tag = data.get("tag_name") or ""
+    if not is_newer_version(tag, current_version):
+        return None
+
+    assets = data.get("assets") or []
+    zip_asset = None
+    sums_asset = None
+    for asset in assets:
+        if not isinstance(asset, dict):
+            continue
+        name = str(asset.get("name") or "")
+        url = str(asset.get("browser_download_url") or "")
+        if not name or not url:
+            continue
+        if name.lower().endswith("-windows-x64.zip"):
+            zip_asset = asset
+        elif name.upper() == "SHA256SUMS":
+            sums_asset = asset
+
+    if zip_asset is None:
+        return None
+
+    asset_url = _validate_update_url(str(zip_asset["browser_download_url"]))
+    sums_url = _validate_update_url(str(sums_asset["browser_download_url"])) if sums_asset else None
+    return {
+        "tag": tag,
+        "name": str(data.get("name") or tag),
+        "asset_name": str(zip_asset["name"]),
+        "asset_url": asset_url,
+        "asset_size": int(zip_asset.get("size") or 0),
+        "sha256sums_url": sums_url,
+        "html_url": str(data.get("html_url") or ""),
+    }
+
+
+def parse_sha256sums(text, asset_name):
+    """Extract the expected lowercase SHA-256 hex digest for asset_name from SHA256SUMS text."""
+    target = Path(asset_name).name.casefold()
+    for line in text.splitlines():
+        match = _SHA256_LINE_RE.match(line.strip())
+        if not match:
+            continue
+        digest, fname = match.group(1).lower(), Path(match.group(2).replace("\\", "/")).name.casefold()
+        if fname == target:
+            return digest
+    return None
+
+
+def cleanup_update_artifacts(install):
+    """Best-effort cleanup of leftover staging directory and update applier script."""
+    install = Path(install)
+    staging = install / UPDATE_STAGING_DIR
+    script = install / UPDATE_SCRIPT_NAME
+    if staging.exists():
+        shutil.rmtree(staging, ignore_errors=True)
+    if script.exists():
+        try:
+            script.unlink()
+        except OSError:
+            pass
+
+
+def can_self_update(install):
+    """Return True when running on Windows with a writable packaged install directory."""
+    if sys.platform != "win32":
+        return False
+    install = Path(install)
+    if not (install / "Play Battlefront II.exe").is_file():
+        return False
+    probe = install / f".update-write-test-{os.getpid()}"
+    try:
+        probe.write_bytes(b"")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def _validate_zip_member_parts(member_name):
+    normalized = member_name.replace("\\", "/")
+    if normalized.startswith("/") or ntpath.splitdrive(member_name)[0]:
+        raise SetupError(f"Unsafe path in update archive: {member_name}")
+    parts = tuple(p for p in normalized.split("/") if p != "")
+    if not parts:
+        return ()
+    if any(":" in part for part in parts):
+        raise SetupError(f"Unsafe path in update archive: {member_name}")
+    checked_path(parts)
+    return parts
+
+
+def stage_update(install, release, report=lambda _: None, timeout=DOWNLOAD_TIMEOUT_SEC):
+    """Download, verify, and extract a release ZIP into install/.update-staging/payload."""
+    install = Path(install)
+    asset_name = str(release.get("asset_name") or "")
+    checked_path((asset_name,))
+    asset_url = _validate_update_url(str(release["asset_url"]))
+    sums_url = release.get("sha256sums_url")
+    if sums_url:
+        sums_url = _validate_update_url(str(sums_url))
+
+    staging = install / UPDATE_STAGING_DIR
+    if staging.exists():
+        shutil.rmtree(staging, ignore_errors=True)
+    staging.mkdir(parents=True, exist_ok=True)
+    zip_path = staging / asset_name
+    payload = staging / "payload"
+    payload.mkdir(parents=True, exist_ok=True)
+
+    hasher = sha256()
+    downloaded = 0
+    expected_size = int(release.get("asset_size") or 0)
+
+    try:
+        with _open_update_url(asset_url, timeout=timeout) as resp:
+            if not expected_size:
+                header_len = resp.headers.get("Content-Length")
+                if header_len and header_len.isdigit():
+                    expected_size = int(header_len)
+            with zip_path.open("wb") as out:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    hasher.update(chunk)
+                    downloaded += len(chunk)
+                    if expected_size > 0:
+                        report(min(1.0, max(0.0, downloaded / expected_size)))
+        report(1.0)
+
+        actual_digest = hasher.hexdigest().lower()
+        if sums_url:
+            with _open_update_url(sums_url, timeout=timeout) as resp:
+                sums_text = resp.read().decode("utf-8", errors="replace")
+            expected_digest = parse_sha256sums(sums_text, asset_name)
+            if not expected_digest:
+                raise SetupError(f"SHA256SUMS does not contain an entry for {asset_name}.")
+            if actual_digest != expected_digest:
+                raise SetupError(
+                    f"Update checksum mismatch for {asset_name} "
+                    f"(expected {expected_digest[:12]}..., got {actual_digest[:12]}...)."
+                )
+
+        with zipfile.ZipFile(zip_path, "r") as archive:
+            bad = archive.testzip()
+            if bad is not None:
+                raise SetupError(f"Update archive failed integrity check at: {bad}")
+            for info in archive.infolist():
+                parts = _validate_zip_member_parts(info.filename)
+                if not parts:
+                    continue
+                if parts[0].casefold() in _PROTECTED_CASEFOLD:
+                    continue
+                if info.is_dir() or info.filename.endswith(("/", "\\")):
+                    continue
+                target = payload.joinpath(*parts)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with archive.open(info, "r") as src, target.open("wb") as dst:
+                    shutil.copyfileobj(src, dst, length=65536)
+
+        if not (payload / "Play Battlefront II.exe").is_file() or not (payload / RUNTIME).is_file():
+            raise SetupError("Update archive is missing required executable files.")
+        return payload
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+
+def _strip_trailing_sep(path):
+    return str(Path(path).resolve()).rstrip("\\/")
+
+
+def build_update_script(install, payload, pid, relaunch_args=None):
+    """Build the Windows batch script that waits for exit, applies payload, and relaunches."""
+    install_dir = _strip_trailing_sep(install)
+    payload_dir = _strip_trailing_sep(payload)
+    staging_dir = _strip_trailing_sep(Path(install) / UPDATE_STAGING_DIR)
+    exe_path = f"{install_dir}\\Play Battlefront II.exe"
+
+    args = [str(a) for a in (relaunch_args or []) if a]
+    if "--no-update" not in args:
+        args.append("--no-update")
+    quoted_args = " ".join(f'"{a}"' if " " in a else a for a in args)
+
+    return "\r\n".join([
+        "@echo off",
+        "setlocal",
+        f"set \"PID={int(pid)}\"",
+        "for /L %%I in (1,1,30) do (",
+        "    tasklist /FI \"PID eq %PID%\" /FO CSV /NH 2>nul | findstr /C:\"\\\"%PID%\\\"\" >nul",
+        "    if errorlevel 1 goto apply",
+        "    ping -n 2 127.0.0.1 >nul",
+        ")",
+        ":apply",
+        f"robocopy \"{payload_dir}\" \"{install_dir}\" /E /R:5 /W:1 /NFL /NDL /NJH /NJS >nul",
+        f"rmdir /S /Q \"{staging_dir}\" 2>nul",
+        f"start \"\" \"{exe_path}\" {quoted_args}",
+        "(goto) 2>nul & del \"%~f0\"",
+        "",
+    ])
+
+
+def launch_update_applier(install, payload, relaunch_args=None):
+    """Write .update-apply.cmd and spawn it detached so the launcher can exit and be replaced."""
+    install = Path(install)
+    script_path = install / UPDATE_SCRIPT_NAME
+    script_text = build_update_script(install, payload, os.getpid(), relaunch_args=relaunch_args)
+    script_path.write_text(script_text, encoding="utf-8", newline="")
+    flags = 0
+    if sys.platform == "win32":
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    subprocess.Popen(
+        ["cmd.exe", "/c", str(script_path)],
+        cwd=str(install),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=flags,
+        close_fds=True,
+    )
+    return script_path
+
+
 def _apply_dark_titlebar(window):
     if sys.platform != "win32":
         return
@@ -766,7 +1084,9 @@ def _resolve_icon_path(install):
     return None
 
 
-def player_setup(install, quick_launch=False):
+def player_setup(install, quick_launch=False, auto_update=True):
+    cleanup_update_artifacts(install)
+
     if not (install / RUNTIME).is_file():
         root = tk.Tk()
         root.withdraw()
@@ -779,6 +1099,15 @@ def player_setup(install, quick_launch=False):
     disc_present = has_game_files(imported) or has_game_files(install)
 
     if quick_launch and disc_present:
+        if auto_update and can_self_update(install):
+            try:
+                release = fetch_latest_release(timeout=4)
+                if release is not None:
+                    payload = stage_update(install, release)
+                    launch_update_applier(install, payload, ["--quick-launch", "--no-update"])
+                    return 0
+            except (OSError, SetupError, urllib.error.URLError, ValueError, zipfile.BadZipFile):
+                cleanup_update_artifacts(install)
         try:
             existing = imported if has_game_files(imported) else install
             with (existing / "default.xbe").open("rb") as xbe:
@@ -865,6 +1194,21 @@ def player_setup(install, quick_launch=False):
         value="First launch detected: optimal settings auto-applied for your PC." if auto_tuned_now else ""
     )
 
+    # Hidden-by-default Auto-Update Banner (shown only while downloading/applying an update)
+    update_card = tk.Frame(body, bg=BG_CARD, highlightthickness=1, highlightbackground=ACCENT_CYAN)
+    update_hdr = tk.Frame(update_card, bg="#142033", padx=10, pady=5)
+    update_hdr.pack(fill="x")
+    tk.Frame(update_hdr, bg=ACCENT_CYAN, width=3, height=14).pack(side="left", padx=(0, 8))
+    tk.Label(update_hdr, text="AUTO-UPDATE", bg="#142033", fg=ACCENT_CYAN_HI,
+             font=("Segoe UI", 8, "bold")).pack(side="left")
+    update_inner = tk.Frame(update_card, bg=BG_CARD, padx=12, pady=8)
+    update_inner.pack(fill="x")
+    update_status_var = tk.StringVar(value="Checking for updates...")
+    tk.Label(update_inner, textvariable=update_status_var, bg=BG_CARD, fg=FG_HI,
+             font=("Segoe UI", 8, "bold")).pack(anchor="w", pady=(0, 4))
+    update_progress = ttk.Progressbar(update_inner, maximum=1.0, style="Holo.Horizontal.TProgressbar")
+    update_progress.pack(fill="x")
+
     def make_card(parent, title, accent=ACCENT_CYAN):
         card = tk.Frame(parent, bg=BG_CARD, highlightthickness=1, highlightbackground=BORDER)
         card.pack(fill="x", pady=(0, 10))
@@ -875,10 +1219,10 @@ def player_setup(install, quick_launch=False):
                  font=("Segoe UI", 8, "bold")).pack(side="left")
         inner = tk.Frame(card, bg=BG_CARD, padx=12, pady=10)
         inner.pack(fill="x")
-        return inner, hdr
+        return inner, hdr, card
 
     # Card 1: Hardware Profile & Auto-Tune
-    hw_inner, hw_hdr = make_card(body, "SYSTEM PROFILE & AUTO-TUNE")
+    hw_inner, hw_hdr, hw_card = make_card(body, "SYSTEM PROFILE & AUTO-TUNE")
     tier_color = {
         "PERFORMANCE": ACCENT_EMERALD,
         "BALANCED": ACCENT_CYAN,
@@ -910,7 +1254,7 @@ def player_setup(install, quick_launch=False):
              font=("Segoe UI", 8)).pack(side="left")
 
     # Card 2: Quick Display & Performance Settings
-    cfg_inner, _ = make_card(body, "DISPLAY, PERFORMANCE & AUDIO")
+    cfg_inner, _, _ = make_card(body, "DISPLAY, PERFORMANCE & AUDIO")
     grid = tk.Frame(cfg_inner, bg=BG_CARD)
     grid.pack(fill="x")
     grid.columnconfigure(1, weight=1)
@@ -1030,7 +1374,7 @@ def player_setup(install, quick_launch=False):
                  border=ACCENT_CYAN, padx=10, pady=4, font=("Segoe UI", 8, "bold")).pack(side="right")
 
     # Card 3: Xbox Disc Setup
-    disc_inner, _ = make_card(body, "XBOX DISC DATA", accent=ACCENT_EMERALD if disc_present else ACCENT_AMBER)
+    disc_inner, _, _ = make_card(body, "XBOX DISC DATA", accent=ACCENT_EMERALD if disc_present else ACCENT_AMBER)
     disc_msg_var = tk.StringVar(
         value="Rev 1 Xbox disc files verified in game_files — ready to deploy."
         if disc_present else
@@ -1056,8 +1400,10 @@ def player_setup(install, quick_launch=False):
     footer.pack(fill="x")
 
     updates = SimpleQueue()
+    update_events = SimpleQueue()
     busy = False
     process = None
+    closing = False
 
     def set_disc_ready():
         nonlocal disc_present
@@ -1146,7 +1492,7 @@ def player_setup(install, quick_launch=False):
             subprocess.Popen(["xdg-open", str(install)])
 
     def do_play():
-        nonlocal process
+        nonlocal process, closing
         if busy or not disc_present:
             return
         try:
@@ -1158,6 +1504,7 @@ def player_setup(install, quick_launch=False):
         except (OSError, SetupError) as error:
             messagebox.showerror("Could not start Battlefront II", str(error), parent=root)
             return
+        closing = True
         root.destroy()
 
     play_btn = _make_button(
@@ -1171,8 +1518,105 @@ def player_setup(install, quick_launch=False):
     _make_button(footer, "Open Folder", do_open_folder, padx=14, pady=8).pack(side="left", padx=(0, 8))
     _make_button(footer, "Reset Defaults", do_reset, padx=14, pady=8).pack(side="right")
 
+    def start_update_download(release):
+        nonlocal busy
+        tag = release["tag"]
+        busy = True
+        play_btn.configure(state="disabled", cursor="arrow")
+        iso_btn.configure(state="disabled")
+        folder_btn.configure(state="disabled")
+        update_status_var.set(f"Updating to {tag}... Downloading release package")
+        update_progress.configure(value=0)
+        update_card.pack(fill="x", pady=(0, 10), before=hw_card)
+        toast_lbl.configure(fg=ACCENT_CYAN_HI)
+        toast_var.set(f"Downloading update {tag}...")
+
+        def download_work():
+            try:
+                payload = stage_update(
+                    install, release,
+                    lambda v: update_events.put(("progress", v)),
+                )
+            except (OSError, SetupError, urllib.error.URLError, ValueError, zipfile.BadZipFile) as error:
+                update_events.put(("update_error", str(error)))
+            else:
+                update_events.put(("staged", (tag, payload)))
+
+        Thread(target=download_work, daemon=True).start()
+
+    def poll_updates():
+        nonlocal busy, closing
+        if closing:
+            return
+        keep_polling = True
+        try:
+            while True:
+                event, value = update_events.get_nowait()
+                if event == "no_update":
+                    keep_polling = False
+                elif event == "update_found":
+                    if not busy and not closing:
+                        start_update_download(value)
+                    else:
+                        keep_polling = False
+                elif event == "progress":
+                    update_progress.configure(value=value)
+                    pct = int(round(value * 100))
+                    update_status_var.set(f"Downloading update... {pct}%")
+                elif event == "staged":
+                    tag, payload = value
+                    update_status_var.set(f"Installing {tag} and restarting...")
+                    update_progress.configure(value=1.0)
+                    try:
+                        launch_update_applier(install, payload, ["--no-update"])
+                    except OSError as error:
+                        update_card.pack_forget()
+                        busy = False
+                        iso_btn.configure(state="normal")
+                        folder_btn.configure(state="normal")
+                        if disc_present:
+                            play_btn.configure(state="normal", cursor="hand2")
+                        toast_lbl.configure(fg=ACCENT_AMBER)
+                        toast_var.set(f"Update check skipped: {error}")
+                        keep_polling = False
+                    else:
+                        closing = True
+                        root.destroy()
+                        return
+                elif event == "update_error":
+                    update_card.pack_forget()
+                    busy = False
+                    iso_btn.configure(state="normal")
+                    folder_btn.configure(state="normal")
+                    if disc_present:
+                        play_btn.configure(state="normal", cursor="hand2")
+                    toast_lbl.configure(fg=ACCENT_AMBER)
+                    toast_var.set(f"Auto-update skipped: {value}")
+                    keep_polling = False
+        except Empty:
+            pass
+        if keep_polling and not closing:
+            root.after(100, poll_updates)
+
+    if auto_update and can_self_update(install):
+        def check_work():
+            try:
+                release = fetch_latest_release()
+            except (OSError, SetupError, urllib.error.URLError, ValueError):
+                update_events.put(("no_update", None))
+            else:
+                if release is not None:
+                    update_events.put(("update_found", release))
+                else:
+                    update_events.put(("no_update", None))
+
+        Thread(target=check_work, daemon=True).start()
+        root.after(100, poll_updates)
+
     def close():
+        nonlocal closing
         if not busy:
+            closing = True
             root.destroy()
 
     root.protocol("WM_DELETE_WINDOW", close)
@@ -1190,8 +1634,27 @@ def main():
                         help="Detect hardware, write optimal bf2_recomp.ini, and exit.")
     parser.add_argument("--quick-launch", action="store_true",
                         help="Skip the launcher UI and start the game immediately if disc files are ready.")
+    parser.add_argument("--no-update", action="store_true",
+                        help="Skip the automatic GitHub release update check on launch.")
+    parser.add_argument("--check-update", action="store_true",
+                        help="Check GitHub Releases for a newer version and exit.")
     args = parser.parse_args()
     install = args.install_dir.resolve()
+    if args.check_update:
+        try:
+            release = fetch_latest_release()
+        except (OSError, SetupError, urllib.error.URLError, ValueError) as error:
+            msg = f"Update check failed (current {APP_VERSION}): {error}"
+            if sys.stdout is not None:
+                print(msg)
+            return 1
+        if release is not None:
+            msg = f"Update available: {APP_VERSION} -> {release['tag']} ({release['asset_name']})"
+        else:
+            msg = f"Up to date: {APP_VERSION}"
+        if sys.stdout is not None:
+            print(msg)
+        return 0
     if args.import_only:
         try:
             import_disc(args.import_only, install)
@@ -1219,7 +1682,7 @@ def main():
         except OSError:
             pass
         return 0
-    return player_setup(install, quick_launch=args.quick_launch)
+    return player_setup(install, quick_launch=args.quick_launch, auto_update=not args.no_update)
 
 
 if __name__ == "__main__":
