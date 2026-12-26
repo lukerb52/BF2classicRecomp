@@ -1231,8 +1231,8 @@ static void *mcpx_apu_frame_thread(void *arg)
 {
     MCPXAPUState *d = MCPX_APU_DEVICE(arg);
 #ifdef _WIN32
-    /* Keep the 5.3 ms audio feeder ahead of CPU-bound guest/render threads. */
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    /* Keep the 5.3 ms audio feeder ahead of CPU-bound guest/render threads without starving them. */
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     bool timer_period_set = (timeBeginPeriod(1) == TIMERR_NOERROR);
 #endif
     qemu_mutex_lock(&d->lock);

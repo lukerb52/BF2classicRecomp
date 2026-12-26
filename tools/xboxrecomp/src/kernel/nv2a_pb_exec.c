@@ -3676,15 +3676,16 @@ static int vsh_try_world_backend(void)
     }
 
     static uint32_t s_unrolled_indices[NV_MAX_INDICES * 3];
+    uint32_t base_sub = (!s_gpu.inline_active) ? min_idx : 0;
     uint32_t index_count = 0;
     switch (s_gpu.prim) {
     case NV_PRIM_TRIANGLES:
         for (uint32_t i = 0; i + 2 < n; i += 3) {
             uint32_t i0 = s_gpu.idx[i], i1 = s_gpu.idx[i+1], i2 = s_gpu.idx[i+2];
             if (i0 == i1 || i1 == i2 || i0 == i2) continue;
-            s_unrolled_indices[index_count++] = i0;
-            s_unrolled_indices[index_count++] = i1;
-            s_unrolled_indices[index_count++] = i2;
+            s_unrolled_indices[index_count++] = i0 - base_sub;
+            s_unrolled_indices[index_count++] = i1 - base_sub;
+            s_unrolled_indices[index_count++] = i2 - base_sub;
         }
         break;
     case NV_PRIM_TRIANGLE_STRIP: {
@@ -3697,9 +3698,9 @@ static int vsh_try_world_backend(void)
                 i0 = s_gpu.idx[i]; i1 = s_gpu.idx[i+1]; i2 = s_gpu.idx[i+2];
             }
             if (i0 == i1 || i1 == i2 || i0 == i2) continue;
-            s_unrolled_indices[index_count++] = i0;
-            s_unrolled_indices[index_count++] = i1;
-            s_unrolled_indices[index_count++] = i2;
+            s_unrolled_indices[index_count++] = i0 - base_sub;
+            s_unrolled_indices[index_count++] = i1 - base_sub;
+            s_unrolled_indices[index_count++] = i2 - base_sub;
         }
         break;
     }
@@ -3708,23 +3709,23 @@ static int vsh_try_world_backend(void)
         for (uint32_t i = 1; i + 1 < n; i++) {
             uint32_t i0 = s_gpu.idx[0], i1 = s_gpu.idx[i], i2 = s_gpu.idx[i+1];
             if (i0 == i1 || i1 == i2 || i0 == i2) continue;
-            s_unrolled_indices[index_count++] = i0;
-            s_unrolled_indices[index_count++] = i1;
-            s_unrolled_indices[index_count++] = i2;
+            s_unrolled_indices[index_count++] = i0 - base_sub;
+            s_unrolled_indices[index_count++] = i1 - base_sub;
+            s_unrolled_indices[index_count++] = i2 - base_sub;
         }
         break;
     case NV_PRIM_QUADS:
         for (uint32_t i = 0; i + 3 < n; i += 4) {
             uint32_t i0 = s_gpu.idx[i], i1 = s_gpu.idx[i+1], i2 = s_gpu.idx[i+2], i3 = s_gpu.idx[i+3];
             if (i0 != i1 && i1 != i2 && i0 != i2) {
-                s_unrolled_indices[index_count++] = i0;
-                s_unrolled_indices[index_count++] = i1;
-                s_unrolled_indices[index_count++] = i2;
+                s_unrolled_indices[index_count++] = i0 - base_sub;
+                s_unrolled_indices[index_count++] = i1 - base_sub;
+                s_unrolled_indices[index_count++] = i2 - base_sub;
             }
             if (i0 != i2 && i2 != i3 && i0 != i3) {
-                s_unrolled_indices[index_count++] = i0;
-                s_unrolled_indices[index_count++] = i2;
-                s_unrolled_indices[index_count++] = i3;
+                s_unrolled_indices[index_count++] = i0 - base_sub;
+                s_unrolled_indices[index_count++] = i2 - base_sub;
+                s_unrolled_indices[index_count++] = i3 - base_sub;
             }
         }
         break;
@@ -3732,14 +3733,14 @@ static int vsh_try_world_backend(void)
         for (uint32_t i = 0; i + 3 < n; i += 2) {
             uint32_t i0 = s_gpu.idx[i], i1 = s_gpu.idx[i+1], i2 = s_gpu.idx[i+2], i3 = s_gpu.idx[i+3];
             if (i0 != i1 && i1 != i3 && i0 != i3) {
-                s_unrolled_indices[index_count++] = i0;
-                s_unrolled_indices[index_count++] = i1;
-                s_unrolled_indices[index_count++] = i3;
+                s_unrolled_indices[index_count++] = i0 - base_sub;
+                s_unrolled_indices[index_count++] = i1 - base_sub;
+                s_unrolled_indices[index_count++] = i3 - base_sub;
             }
             if (i0 != i3 && i3 != i2 && i0 != i2) {
-                s_unrolled_indices[index_count++] = i0;
-                s_unrolled_indices[index_count++] = i3;
-                s_unrolled_indices[index_count++] = i2;
+                s_unrolled_indices[index_count++] = i0 - base_sub;
+                s_unrolled_indices[index_count++] = i3 - base_sub;
+                s_unrolled_indices[index_count++] = i2 - base_sub;
             }
         }
         break;
@@ -3821,10 +3822,6 @@ static int vsh_try_world_backend(void)
                 attr_desc[a][2] = s_gpu.attr[a].type;
                 attr_desc[a][3] = s_gpu.attr[a].size;
             }
-        }
-        if (min_idx) {
-            for (uint32_t i = 0; i < index_count; i++)
-                s_unrolled_indices[i] -= min_idx;
         }
     }
 

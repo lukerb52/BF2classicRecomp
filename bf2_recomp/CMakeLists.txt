@@ -94,6 +94,10 @@ if(MSVC)
         src/recomp/gen/recomp_0050.c
         PROPERTIES COMPILE_OPTIONS /Od
     )
+    set_source_files_properties(
+        src/gpu_world.c
+        PROPERTIES COMPILE_OPTIONS /arch:AVX2
+    )
 
     target_link_options(${PROJECT_NAME} PRIVATE
         /LARGEADDRESSAWARE

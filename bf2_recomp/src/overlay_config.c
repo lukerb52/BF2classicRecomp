@@ -28,16 +28,25 @@ static bool overlay_atomic_replace(const char *tmp_path, const char *ini_path)
 extern void mkb_apply_live_config(double sens, double sens_x, double sens_y, double dz, int smooth, int invert_y, long full);
 extern void xbox_apu_set_volume(int percent);
 extern void xbox_apu_set_muted(int muted);
+extern void xbox_apu_set_hrtf(int enabled);
+extern void gpu_world_set_occlusion_conservative(int enabled);
+#ifdef _WIN32
+extern void xbox_FramebufferWindowApplyDisplay(int mode, int client_w, int client_h);
+#endif
 
 void overlay_config_defaults(OverlayConfig *cfg)
 {
     if (!cfg) return;
     cfg->res_scale = 2;
+    cfg->fullscreen = 0;
+    cfg->window_width = 1280;
+    cfg->window_height = 720;
     strncpy(cfg->aspect, "16:9", sizeof(cfg->aspect) - 1);
     cfg->aspect[sizeof(cfg->aspect) - 1] = '\0';
     cfg->vsync = 0;
     cfg->fps_limit = 0;
     cfg->cas = 1;
+    cfg->occlusion_fast = 0;
     cfg->mouse_sens = 1.0f;
     cfg->mouse_sens_x = 1.0f;
     cfg->mouse_sens_y = 1.0f;
@@ -48,6 +57,8 @@ void overlay_config_defaults(OverlayConfig *cfg)
     cfg->show_fps = 1;
     cfg->audio_volume = 100;
     cfg->audio_mute = 0;
+    cfg->audio_hrtf = 1;
+    cfg->audio_buffer_count = 8;
     strncpy(cfg->player_name, "Trooper", sizeof(cfg->player_name) - 1);
     cfg->player_name[sizeof(cfg->player_name) - 1] = '\0';
     strncpy(cfg->session_name, "SWBF2 Recomp Match", sizeof(cfg->session_name) - 1);
@@ -73,9 +84,13 @@ void overlay_config_clamp(OverlayConfig *cfg)
 {
     if (!cfg) return;
     cfg->res_scale = clamp_i(cfg->res_scale, 1, 4);
+    cfg->fullscreen = clamp_i(cfg->fullscreen, 0, 2);
+    cfg->window_width = clamp_i(cfg->window_width, 320, 7680);
+    cfg->window_height = clamp_i(cfg->window_height, 240, 4320);
     cfg->vsync = cfg->vsync ? 1 : 0;
     cfg->fps_limit = clamp_i(cfg->fps_limit, 0, 360);
     cfg->cas = cfg->cas ? 1 : 0;
+    cfg->occlusion_fast = cfg->occlusion_fast ? 1 : 0;
     cfg->mouse_sens = clamp_f(cfg->mouse_sens, 0.1f, 10.0f);
     cfg->mouse_sens_x = clamp_f(cfg->mouse_sens_x, 0.1f, 10.0f);
     cfg->mouse_sens_y = clamp_f(cfg->mouse_sens_y, 0.1f, 10.0f);
@@ -86,6 +101,8 @@ void overlay_config_clamp(OverlayConfig *cfg)
     cfg->show_fps = cfg->show_fps ? 1 : 0;
     cfg->audio_volume = clamp_i(cfg->audio_volume, 0, 100);
     cfg->audio_mute = cfg->audio_mute ? 1 : 0;
+    cfg->audio_hrtf = cfg->audio_hrtf ? 1 : 0;
+    cfg->audio_buffer_count = clamp_i(cfg->audio_buffer_count, 2, 16);
     cfg->net_port_base = clamp_i(cfg->net_port_base, 0, 30000);
     if (!cfg->player_name[0]) {
         strncpy(cfg->player_name, "Trooper", sizeof(cfg->player_name) - 1);
@@ -140,12 +157,20 @@ bool overlay_config_load(OverlayConfig *cfg, const char *ini_path)
             cfg->aspect[sizeof(cfg->aspect) - 1] = '\0';
         } else if (!strcmp(key, "res_scale")) {
             cfg->res_scale = atoi(val);
+        } else if (!strcmp(key, "fullscreen")) {
+            cfg->fullscreen = atoi(val);
+        } else if (!strcmp(key, "window_width")) {
+            cfg->window_width = atoi(val);
+        } else if (!strcmp(key, "window_height")) {
+            cfg->window_height = atoi(val);
         } else if (!strcmp(key, "vsync")) {
             cfg->vsync = atoi(val);
         } else if (!strcmp(key, "fps_limit")) {
             cfg->fps_limit = atoi(val);
         } else if (!strcmp(key, "cas")) {
             cfg->cas = atoi(val);
+        } else if (!strcmp(key, "occlusion_mode")) {
+            cfg->occlusion_fast = (!strcmp(val, "conservative") || !strcmp(val, "1")) ? 1 : 0;
         } else if (!strcmp(key, "show_fps")) {
             cfg->show_fps = atoi(val);
         } else if (!strcmp(key, "mouse_sens")) {
@@ -166,6 +191,10 @@ bool overlay_config_load(OverlayConfig *cfg, const char *ini_path)
             cfg->audio_volume = atoi(val);
         } else if (!strcmp(key, "mute") || !strcmp(key, "audio_mute")) {
             cfg->audio_mute = atoi(val);
+        } else if (!strcmp(key, "audio_hrtf")) {
+            cfg->audio_hrtf = (atoi(val) != 0) ? 1 : 0;
+        } else if (!strcmp(key, "audio_buffer_count")) {
+            cfg->audio_buffer_count = atoi(val);
         } else if (!strcmp(key, "player_name")) {
             strncpy(cfg->player_name, val, sizeof(cfg->player_name) - 1);
             cfg->player_name[sizeof(cfg->player_name) - 1] = '\0';
@@ -202,9 +231,13 @@ bool overlay_config_save(const OverlayConfig *cfg, const char *ini_path)
         fprintf(fout, "[Graphics]\n");
         fprintf(fout, "aspect=%s\n", cfg->aspect);
         fprintf(fout, "res_scale=%d\n", cfg->res_scale);
+        fprintf(fout, "fullscreen=%d\n", cfg->fullscreen);
+        fprintf(fout, "window_width=%d\n", cfg->window_width);
+        fprintf(fout, "window_height=%d\n", cfg->window_height);
         fprintf(fout, "vsync=%d\n", cfg->vsync);
         fprintf(fout, "fps_limit=%d\n", cfg->fps_limit);
         fprintf(fout, "cas=%d\n", cfg->cas);
+        fprintf(fout, "occlusion_mode=%s\n", cfg->occlusion_fast ? "conservative" : "exact");
         fprintf(fout, "show_fps=%d\n\n", cfg->show_fps);
         fprintf(fout, "[Controls]\n");
         fprintf(fout, "mouse_input=1\n");
@@ -217,7 +250,9 @@ bool overlay_config_save(const OverlayConfig *cfg, const char *ini_path)
         fprintf(fout, "mouse_full=%d\n\n", cfg->mouse_full);
         fprintf(fout, "[Audio]\n");
         fprintf(fout, "volume=%d\n", cfg->audio_volume);
-        fprintf(fout, "mute=%d\n\n", cfg->audio_mute);
+        fprintf(fout, "mute=%d\n", cfg->audio_mute);
+        fprintf(fout, "audio_hrtf=%d\n", cfg->audio_hrtf);
+        fprintf(fout, "audio_buffer_count=%d\n\n", cfg->audio_buffer_count);
         fprintf(fout, "[Network]\n");
         fprintf(fout, "player_name=%s\n", cfg->player_name);
         fprintf(fout, "session_name=%s\n", cfg->session_name);
@@ -231,19 +266,24 @@ bool overlay_config_save(const OverlayConfig *cfg, const char *ini_path)
     char current_section[64] = "";
     bool seen_graphics = false, seen_controls = false, seen_audio = false, seen_network = false;
     bool wrote_aspect = false, wrote_res_scale = false, wrote_vsync = false;
-    bool wrote_fps_limit = false, wrote_cas = false, wrote_show_fps = false;
+    bool wrote_fullscreen = false, wrote_win_w = false, wrote_win_h = false;
+    bool wrote_fps_limit = false, wrote_cas = false, wrote_occ = false, wrote_show_fps = false;
     bool wrote_sens = false, wrote_sens_x = false, wrote_sens_y = false;
     bool wrote_deadzone = false, wrote_smoothing = false, wrote_invert_y = false, wrote_full = false;
-    bool wrote_volume = false, wrote_mute = false;
+    bool wrote_volume = false, wrote_mute = false, wrote_hrtf = false, wrote_buf_count = false;
     bool wrote_player_name = false, wrote_session_name = false, wrote_net_port_base = false;
 
     #define FLUSH_SECTION_KEYS() do { \
         if (!strcmp(current_section, "Graphics")) { \
             if (!wrote_aspect) { fprintf(fout, "aspect=%s\n", cfg->aspect); wrote_aspect = true; } \
             if (!wrote_res_scale) { fprintf(fout, "res_scale=%d\n", cfg->res_scale); wrote_res_scale = true; } \
+            if (!wrote_fullscreen) { fprintf(fout, "fullscreen=%d\n", cfg->fullscreen); wrote_fullscreen = true; } \
+            if (!wrote_win_w) { fprintf(fout, "window_width=%d\n", cfg->window_width); wrote_win_w = true; } \
+            if (!wrote_win_h) { fprintf(fout, "window_height=%d\n", cfg->window_height); wrote_win_h = true; } \
             if (!wrote_vsync) { fprintf(fout, "vsync=%d\n", cfg->vsync); wrote_vsync = true; } \
             if (!wrote_fps_limit) { fprintf(fout, "fps_limit=%d\n", cfg->fps_limit); wrote_fps_limit = true; } \
             if (!wrote_cas) { fprintf(fout, "cas=%d\n", cfg->cas); wrote_cas = true; } \
+            if (!wrote_occ) { fprintf(fout, "occlusion_mode=%s\n", cfg->occlusion_fast ? "conservative" : "exact"); wrote_occ = true; } \
             if (!wrote_show_fps) { fprintf(fout, "show_fps=%d\n", cfg->show_fps); wrote_show_fps = true; } \
         } else if (!strcmp(current_section, "Controls")) { \
             if (!wrote_sens) { fprintf(fout, "mouse_sens=%.2f\n", cfg->mouse_sens); wrote_sens = true; } \
@@ -256,6 +296,8 @@ bool overlay_config_save(const OverlayConfig *cfg, const char *ini_path)
         } else if (!strcmp(current_section, "Audio")) { \
             if (!wrote_volume) { fprintf(fout, "volume=%d\n", cfg->audio_volume); wrote_volume = true; } \
             if (!wrote_mute) { fprintf(fout, "mute=%d\n", cfg->audio_mute); wrote_mute = true; } \
+            if (!wrote_hrtf) { fprintf(fout, "audio_hrtf=%d\n", cfg->audio_hrtf); wrote_hrtf = true; } \
+            if (!wrote_buf_count) { fprintf(fout, "audio_buffer_count=%d\n", cfg->audio_buffer_count); wrote_buf_count = true; } \
         } else if (!strcmp(current_section, "Network")) { \
             if (!wrote_player_name) { fprintf(fout, "player_name=%s\n", cfg->player_name); wrote_player_name = true; } \
             if (!wrote_session_name) { fprintf(fout, "session_name=%s\n", cfg->session_name); wrote_session_name = true; } \
@@ -303,6 +345,15 @@ bool overlay_config_save(const OverlayConfig *cfg, const char *ini_path)
         } else if (!strcmp(key, "res_scale")) {
             fprintf(fout, "res_scale=%d\n", cfg->res_scale);
             wrote_res_scale = true;
+        } else if (!strcmp(key, "fullscreen")) {
+            fprintf(fout, "fullscreen=%d\n", cfg->fullscreen);
+            wrote_fullscreen = true;
+        } else if (!strcmp(key, "window_width")) {
+            fprintf(fout, "window_width=%d\n", cfg->window_width);
+            wrote_win_w = true;
+        } else if (!strcmp(key, "window_height")) {
+            fprintf(fout, "window_height=%d\n", cfg->window_height);
+            wrote_win_h = true;
         } else if (!strcmp(key, "vsync")) {
             fprintf(fout, "vsync=%d\n", cfg->vsync);
             wrote_vsync = true;
@@ -312,6 +363,9 @@ bool overlay_config_save(const OverlayConfig *cfg, const char *ini_path)
         } else if (!strcmp(key, "cas")) {
             fprintf(fout, "cas=%d\n", cfg->cas);
             wrote_cas = true;
+        } else if (!strcmp(key, "occlusion_mode")) {
+            fprintf(fout, "occlusion_mode=%s\n", cfg->occlusion_fast ? "conservative" : "exact");
+            wrote_occ = true;
         } else if (!strcmp(key, "show_fps")) {
             fprintf(fout, "show_fps=%d\n", cfg->show_fps);
             wrote_show_fps = true;
@@ -342,6 +396,12 @@ bool overlay_config_save(const OverlayConfig *cfg, const char *ini_path)
         } else if (!strcmp(key, "mute") || !strcmp(key, "audio_mute")) {
             fprintf(fout, "mute=%d\n", cfg->audio_mute);
             wrote_mute = true;
+        } else if (!strcmp(key, "audio_hrtf")) {
+            fprintf(fout, "audio_hrtf=%d\n", cfg->audio_hrtf);
+            wrote_hrtf = true;
+        } else if (!strcmp(key, "audio_buffer_count")) {
+            fprintf(fout, "audio_buffer_count=%d\n", cfg->audio_buffer_count);
+            wrote_buf_count = true;
         } else if (!strcmp(key, "player_name")) {
             fprintf(fout, "player_name=%s\n", cfg->player_name);
             wrote_player_name = true;
@@ -394,6 +454,19 @@ void overlay_config_apply_to_runtime(const OverlayConfig *cfg)
     snprintf(buf, sizeof(buf), "%d", cfg->res_scale);
     OVERLAY_SETENV("RECOMP_RES_SCALE", buf);
 
+    snprintf(buf, sizeof(buf), "%d", cfg->fullscreen);
+    OVERLAY_SETENV("RECOMP_FULLSCREEN", buf);
+
+    snprintf(buf, sizeof(buf), "%d", cfg->window_width);
+    OVERLAY_SETENV("RECOMP_WINDOW_WIDTH", buf);
+
+    snprintf(buf, sizeof(buf), "%d", cfg->window_height);
+    OVERLAY_SETENV("RECOMP_WINDOW_HEIGHT", buf);
+
+#ifdef _WIN32
+    xbox_FramebufferWindowApplyDisplay(cfg->fullscreen, cfg->window_width, cfg->window_height);
+#endif
+
     OVERLAY_SETENV("RECOMP_ASPECT", cfg->aspect);
 
     snprintf(buf, sizeof(buf), "%d", cfg->vsync);
@@ -405,6 +478,9 @@ void overlay_config_apply_to_runtime(const OverlayConfig *cfg)
     snprintf(buf, sizeof(buf), "%d", cfg->cas);
     OVERLAY_SETENV("RECOMP_CAS", buf);
 
+    OVERLAY_SETENV("RECOMP_OCCLUSION_MODE", cfg->occlusion_fast ? "conservative" : "exact");
+    gpu_world_set_occlusion_conservative(cfg->occlusion_fast);
+
     snprintf(buf, sizeof(buf), "%d", cfg->show_fps);
     OVERLAY_SETENV("RECOMP_SHOW_FPS", buf);
 
@@ -414,6 +490,12 @@ void overlay_config_apply_to_runtime(const OverlayConfig *cfg)
     snprintf(buf, sizeof(buf), "%d", cfg->audio_mute);
     OVERLAY_SETENV("RECOMP_AUDIO_MUTE", buf);
 
+    snprintf(buf, sizeof(buf), "%d", cfg->audio_hrtf);
+    OVERLAY_SETENV("RECOMP_APU_HRTF", buf);
+
+    snprintf(buf, sizeof(buf), "%d", cfg->audio_buffer_count);
+    OVERLAY_SETENV("RECOMP_AUDIO_BUF_COUNT", buf);
+
     OVERLAY_SETENV("RECOMP_PLAYER_NAME", cfg->player_name);
     OVERLAY_SETENV("RECOMP_SESSION_NAME", cfg->session_name);
 
@@ -422,6 +504,7 @@ void overlay_config_apply_to_runtime(const OverlayConfig *cfg)
 
     xbox_apu_set_volume(cfg->audio_volume);
     xbox_apu_set_muted(cfg->audio_mute);
+    xbox_apu_set_hrtf(cfg->audio_hrtf);
 
     snprintf(buf, sizeof(buf), "%.2f", cfg->mouse_sens);
     OVERLAY_SETENV("RECOMP_MKB_SENS", buf);

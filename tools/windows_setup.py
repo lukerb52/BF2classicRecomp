@@ -1,13 +1,15 @@
-"""Import the player's original Xbox disc files and start the installed runtime."""
+"""Dark Star Wars tactical launcher, hardware auto-tuner, and Xbox disc importer."""
 
 import argparse
 import ctypes
+from ctypes import wintypes
 from hashlib import file_digest, sha256
 import ntpath
 import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
 import shutil
+import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -23,6 +25,88 @@ DISC_FILES = ("default.xbe", "dashupdate.xbe", "downloader.xbe", "update.xbe")
 DISC_DIRECTORIES = ("Data", "media")
 RUNTIME = "swbf2_recomp.exe"
 XBE_SIZE = 5132288
+APP_VERSION = "v0.1.0"
+
+# Matching Star Wars Tactical Holo-HUD Palette
+BG_ROOT = "#070B12"
+BG_HEADER = "#0C1526"
+BG_CARD = "#0F172A"
+BG_CTRL = "#1E293B"
+BG_CTRL_HOV = "#334155"
+ACCENT_CYAN = "#38BDF8"
+ACCENT_CYAN_HI = "#7DD3FC"
+ACCENT_CYAN_DK = "#0284C7"
+ACCENT_EMERALD = "#10B981"
+ACCENT_AMBER = "#F59E0B"
+ACCENT_CRIMSON = "#EF4444"
+FG_HI = "#F1F5F9"
+FG_MID = "#CBD5E1"
+FG_DIM = "#94A3B8"
+BORDER = "#334155"
+
+WINDOW_SIZE_PRESETS = [
+    (640, 480),
+    (800, 450),
+    (960, 540),
+    (1024, 576),
+    (1280, 720),
+    (1366, 768),
+    (1600, 900),
+    (1920, 1080),
+]
+
+DISPLAY_MODE_LABELS = {
+    0: "Windowed",
+    1: "Borderless Fullscreen",
+    2: "Maximized",
+}
+
+ASPECT_CHOICES = ["16:9", "4:3", "16:10", "21:9", "32:9", "stretch"]
+FPS_CAP_CHOICES = [0, 30, 60, 90, 120, 144, 240]
+AUDIO_BUF_CHOICES = [4, 8, 12, 16]
+
+DEFAULT_INI_VALUES = {
+    "aspect": "16:9",
+    "res_scale": 2,
+    "fullscreen": 0,
+    "window_width": 1280,
+    "window_height": 720,
+    "anisotropy": 16,
+    "cas": 1,
+    "occlusion_mode": "exact",
+    "pipelined_query": 0,
+    "vsync": 0,
+    "fps_limit": 0,
+    "show_fps": 1,
+    "audio_buffer_count": 8,
+    "audio_hrtf": 1,
+}
+
+LOW_BANDWIDTH_TOKENS = (
+    "940m", "940mx", "930m", "930mx", "920m", "920mx", "910m",
+    "840m", "830m", "820m", "740m", "730m", "720m", "710m",
+    "mx110", "mx130", "mx150", "mx230", "mx250",
+    "gt 710", "gt 720", "gt 730", "gt 740", "gt 1030",
+    "r5 m", "r7 m", "radeon 520", "radeon 530",
+)
+
+KEY_SECTIONS = {
+    "aspect": "Graphics",
+    "res_scale": "Graphics",
+    "window_scale": "Graphics",
+    "window_width": "Graphics",
+    "window_height": "Graphics",
+    "fullscreen": "Graphics",
+    "anisotropy": "Graphics",
+    "cas": "Graphics",
+    "occlusion_mode": "Graphics",
+    "pipelined_query": "Graphics",
+    "vsync": "Graphics",
+    "fps_limit": "Graphics",
+    "show_fps": "Graphics",
+    "audio_buffer_count": "Audio",
+    "audio_hrtf": "Audio",
+}
 
 
 class SetupError(Exception):
@@ -128,68 +212,820 @@ def import_disc(source, install, report=lambda _: None):
         staging.rename(dest)
 
 
+# ---------------------------------------------------------------------------
+# Hardware Detection & 4-Tier Auto-Tune Engine (pure Python stdlib)
+# ---------------------------------------------------------------------------
+
+def _classify_gpu_vendor(name):
+    low = name.lower()
+    if "nvidia" in low or "geforce" in low or "quadro" in low or "rtx" in low or "gtx" in low:
+        return "nvidia"
+    if "amd" in low or "radeon" in low or "ati " in low:
+        return "amd"
+    if "intel" in low or "iris" in low or "arc " in low:
+        return "intel"
+    return "other"
+
+
+def _is_discrete_gpu(name, vendor, vram_mb):
+    low = name.lower()
+    if "microsoft basic" in low or "virtual" in low or "remote" in low:
+        return False
+    if vendor == "intel":
+        return "arc " in low and vram_mb >= 3072
+    if vendor == "nvidia":
+        return True
+    if vendor == "amd":
+        if any(tok in low for tok in ("vega 3", "vega 6", "vega 7", "vega 8", "vega 11", "radeon(tm) graphics", "680m", "780m", "890m")):
+            return False
+        return True
+    return vram_mb >= 2048
+
+
+def _parse_vram_mb(raw_val):
+    if raw_val is None:
+        return 0
+    if isinstance(raw_val, bytes):
+        if len(raw_val) >= 8:
+            raw_val = struct.unpack("<Q", raw_val[:8])[0]
+        elif len(raw_val) >= 4:
+            raw_val = struct.unpack("<I", raw_val[:4])[0]
+        else:
+            return 0
+    try:
+        ival = int(raw_val)
+    except (TypeError, ValueError):
+        return 0
+    if ival < 0:
+        ival &= 0xFFFFFFFF
+    return int(ival // (1024 * 1024))
+
+
+def _detect_cpu_name():
+    if sys.platform != "win32":
+        return os.environ.get("PROCESSOR_IDENTIFIER", "x64 Processor")
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
+            val, _ = winreg.QueryValueEx(key, "ProcessorNameString")
+            return " ".join(str(val).split())
+    except OSError:
+        return "x64 Processor"
+
+
+def _detect_physical_cores(logical_threads):
+    if sys.platform == "win32":
+        try:
+            k32 = ctypes.windll.kernel32
+            RelationProcessorCore = 0
+            length = wintypes.DWORD(0)
+            k32.GetLogicalProcessorInformationEx(RelationProcessorCore, None, ctypes.byref(length))
+            if length.value > 0:
+                buf = ctypes.create_string_buffer(length.value)
+                if k32.GetLogicalProcessorInformationEx(RelationProcessorCore, buf, ctypes.byref(length)):
+                    offset = 0
+                    cores = 0
+                    while offset + 8 <= length.value:
+                        rel, size = struct.unpack_from("<II", buf.raw, offset)
+                        if size == 0:
+                            break
+                        if rel == RelationProcessorCore:
+                            cores += 1
+                        offset += size
+                    if cores > 0:
+                        return cores
+        except Exception:
+            pass
+    return max(1, logical_threads // 2)
+
+
+def _detect_gpus():
+    gpus = []
+    if sys.platform == "win32":
+        try:
+            import winreg
+            class_path = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, class_path) as root:
+                for idx in range(32):
+                    sub = f"{idx:04d}"
+                    try:
+                        with winreg.OpenKey(root, sub) as dev:
+                            try:
+                                name, _ = winreg.QueryValueEx(dev, "DriverDesc")
+                            except OSError:
+                                continue
+                            name = str(name).strip()
+                            if not name:
+                                continue
+                            vram_mb = 0
+                            for vkey in ("HardwareInformation.qwMemorySize", "HardwareInformation.MemorySize"):
+                                try:
+                                    raw, _ = winreg.QueryValueEx(dev, vkey)
+                                    parsed = _parse_vram_mb(raw)
+                                    if parsed > vram_mb:
+                                        vram_mb = parsed
+                                except OSError:
+                                    continue
+                            vendor = _classify_gpu_vendor(name)
+                            is_disc = _is_discrete_gpu(name, vendor, vram_mb)
+                            gpus.append({
+                                "name": name,
+                                "vendor": vendor,
+                                "vram_mb": vram_mb,
+                                "is_discrete": is_disc,
+                            })
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+
+    # Deduplicate while keeping highest VRAM entry per adapter name
+    dedup = {}
+    for gpu in gpus:
+        key = gpu["name"].casefold()
+        if key not in dedup or gpu["vram_mb"] > dedup[key]["vram_mb"]:
+            dedup[key] = gpu
+    result = list(dedup.values())
+    if not result:
+        result = [{"name": "Standard Display Adapter", "vendor": "other", "vram_mb": 0, "is_discrete": False}]
+    return result
+
+
+def _detect_ram_gb():
+    if sys.platform == "win32":
+        try:
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", wintypes.DWORD),
+                    ("dwMemoryLoad", wintypes.DWORD),
+                    ("ullTotalPhys", ctypes.c_uint64),
+                    ("ullAvailPhys", ctypes.c_uint64),
+                    ("ullTotalPageFile", ctypes.c_uint64),
+                    ("ullAvailPageFile", ctypes.c_uint64),
+                    ("ullTotalVirtual", ctypes.c_uint64),
+                    ("ullAvailVirtual", ctypes.c_uint64),
+                    ("ullAvailExtendedVirtual", ctypes.c_uint64),
+                ]
+            stat = MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return round(stat.ullTotalPhys / (1024 ** 3), 1)
+        except Exception:
+            pass
+    return 8.0
+
+
+def _detect_display():
+    w, h, hz = 1280, 720, 60
+    if sys.platform == "win32":
+        try:
+            u32 = ctypes.windll.user32
+            sw = u32.GetSystemMetrics(0)
+            sh = u32.GetSystemMetrics(1)
+            if sw > 0 and sh > 0:
+                w, h = int(sw), int(sh)
+
+            class DEVMODEW(ctypes.Structure):
+                _fields_ = [
+                    ("dmDeviceName", wintypes.WCHAR * 32),
+                    ("dmSpecVersion", wintypes.WORD),
+                    ("dmDriverVersion", wintypes.WORD),
+                    ("dmSize", wintypes.WORD),
+                    ("dmDriverExtra", wintypes.WORD),
+                    ("dmFields", wintypes.DWORD),
+                    ("dmPositionX", wintypes.LONG),
+                    ("dmPositionY", wintypes.LONG),
+                    ("dmDisplayOrientation", wintypes.DWORD),
+                    ("dmDisplayFixedOutput", wintypes.DWORD),
+                    ("dmColor", ctypes.c_short),
+                    ("dmDuplex", ctypes.c_short),
+                    ("dmYResolution", ctypes.c_short),
+                    ("dmTTOption", ctypes.c_short),
+                    ("dmCollate", ctypes.c_short),
+                    ("dmFormName", wintypes.WCHAR * 32),
+                    ("dmLogPixels", wintypes.WORD),
+                    ("dmBitsPerPel", wintypes.DWORD),
+                    ("dmPelsWidth", wintypes.DWORD),
+                    ("dmPelsHeight", wintypes.DWORD),
+                    ("dmDisplayFlags", wintypes.DWORD),
+                    ("dmDisplayFrequency", wintypes.DWORD),
+                ]
+            dm = DEVMODEW()
+            dm.dmSize = ctypes.sizeof(DEVMODEW)
+            if u32.EnumDisplaySettingsW(None, -1, ctypes.byref(dm)):
+                if dm.dmPelsWidth > 0 and dm.dmPelsHeight > 0:
+                    w, h = int(dm.dmPelsWidth), int(dm.dmPelsHeight)
+                if dm.dmDisplayFrequency > 1:
+                    hz = int(dm.dmDisplayFrequency)
+        except Exception:
+            pass
+    return w, h, hz
+
+
+def detect_hardware():
+    threads = max(1, os.cpu_count() or 2)
+    cores = _detect_physical_cores(threads)
+    avx2 = False
+    if sys.platform == "win32":
+        try:
+            avx2 = bool(ctypes.windll.kernel32.IsProcessorFeaturePresent(40))
+        except Exception:
+            avx2 = False
+    gpus = _detect_gpus()
+    has_discrete = any(g["is_discrete"] for g in gpus)
+    has_integrated = any(not g["is_discrete"] and "microsoft basic" not in g["name"].lower() for g in gpus)
+    primary = max(gpus, key=lambda g: (1 if g["is_discrete"] else 0, g["vram_mb"]))
+    screen_w, screen_h, refresh_hz = _detect_display()
+    return {
+        "cpu_name": _detect_cpu_name(),
+        "cpu_cores": cores,
+        "cpu_threads": threads,
+        "cpu_avx2": avx2,
+        "gpus": gpus,
+        "primary_gpu": primary["name"],
+        "primary_vendor": primary["vendor"],
+        "primary_vram_mb": primary["vram_mb"],
+        "primary_is_discrete": primary["is_discrete"],
+        "has_hybrid_gpu": bool(has_discrete and has_integrated),
+        "ram_gb": _detect_ram_gb(),
+        "screen_w": screen_w,
+        "screen_h": screen_h,
+        "refresh_hz": refresh_hz,
+    }
+
+
+def _pick_window_size(target_w, target_h, screen_w, screen_h):
+    if screen_w <= 0 or screen_h <= 0:
+        return target_w, target_h
+    fitting = [(w, h) for (w, h) in WINDOW_SIZE_PRESETS if w <= screen_w and h <= screen_h]
+    if not fitting:
+        return WINDOW_SIZE_PRESETS[0]
+    best = [p for p in fitting if p[0] <= target_w and p[1] <= target_h]
+    return best[-1] if best else fitting[0]
+
+
+def recommend_settings(hw):
+    name_low = str(hw.get("primary_gpu", "")).lower()
+    vram = int(hw.get("primary_vram_mb", 0) or 0)
+    is_disc = bool(hw.get("primary_is_discrete", False))
+    cores = int(hw.get("cpu_cores", 2) or 2)
+    threads = int(hw.get("cpu_threads", 4) or 4)
+    screen_w = int(hw.get("screen_w", 1280) or 1280)
+    screen_h = int(hw.get("screen_h", 720) or 720)
+
+    is_low_bw_mobile = any(tok in name_low for tok in LOW_BANDWIDTH_TOKENS)
+
+    if (not is_disc) or is_low_bw_mobile or vram <= 2048 or (cores <= 2 and threads <= 4 and vram <= 2048):
+        tier = "PERFORMANCE"
+        label = "Performance (60 FPS)"
+        reason = "Optimized for smooth 60 FPS on mobile/integrated or 2 GB VRAM GPUs."
+        win_w, win_h = _pick_window_size(1280, 720, screen_w, screen_h)
+        settings = {
+            "res_scale": 1,
+            "fullscreen": 1,
+            "window_width": win_w,
+            "window_height": win_h,
+            "aspect": "16:9",
+            "anisotropy": 4,
+            "cas": 1,
+            "occlusion_mode": "conservative",
+            "pipelined_query": 1,
+            "vsync": 0,
+            "fps_limit": 60,
+            "show_fps": 1,
+            "audio_buffer_count": 12,
+            "audio_hrtf": 1,
+        }
+    elif vram < 6144:
+        tier = "BALANCED"
+        label = "Balanced (HD 2x)"
+        reason = "Sharp 1280x960 HD internal rendering with exact GPU occlusion."
+        win_w, win_h = _pick_window_size(1280, 720, screen_w, screen_h)
+        settings = {
+            "res_scale": 2,
+            "fullscreen": 1,
+            "window_width": win_w,
+            "window_height": win_h,
+            "aspect": "16:9",
+            "anisotropy": 8,
+            "cas": 1,
+            "occlusion_mode": "exact",
+            "pipelined_query": 1,
+            "vsync": 0,
+            "fps_limit": 60,
+            "show_fps": 1,
+            "audio_buffer_count": 8,
+            "audio_hrtf": 1,
+        }
+    elif vram < 10240:
+        tier = "HIGH"
+        label = "High (QHD 3x)"
+        reason = "Crisp 1920x1440 QHD supersampling with full 16x anisotropic filtering."
+        win_w, win_h = _pick_window_size(1600, 900, screen_w, screen_h)
+        settings = {
+            "res_scale": 3,
+            "fullscreen": 1,
+            "window_width": win_w,
+            "window_height": win_h,
+            "aspect": "16:9",
+            "anisotropy": 16,
+            "cas": 1,
+            "occlusion_mode": "exact",
+            "pipelined_query": 0,
+            "vsync": 0,
+            "fps_limit": 0,
+            "show_fps": 1,
+            "audio_buffer_count": 8,
+            "audio_hrtf": 1,
+        }
+    else:
+        tier = "ULTRA"
+        label = "Ultra (4K 4x)"
+        reason = "Maximum 2560x1920 4K internal fidelity for flagship GPUs."
+        win_w, win_h = _pick_window_size(1920, 1080, screen_w, screen_h)
+        settings = {
+            "res_scale": 4,
+            "fullscreen": 1,
+            "window_width": win_w,
+            "window_height": win_h,
+            "aspect": "16:9",
+            "anisotropy": 16,
+            "cas": 1,
+            "occlusion_mode": "exact",
+            "pipelined_query": 0,
+            "vsync": 0,
+            "fps_limit": 0,
+            "show_fps": 1,
+            "audio_buffer_count": 8,
+            "audio_hrtf": 1,
+        }
+
+    return {
+        "tier": tier,
+        "label": label,
+        "reason": reason,
+        "settings": settings,
+    }
+
+
+def ensure_high_perf_gpu_preference(install, hw=None):
+    """Assign High Performance discrete GPU preference for swbf2_recomp.exe on hybrid systems."""
+    if sys.platform != "win32":
+        return False
+    if hw is not None and not hw.get("has_hybrid_gpu"):
+        return False
+    try:
+        import winreg
+        exe_path = str((install / RUNTIME).resolve())
+        key_path = r"Software\Microsoft\DirectX\UserGpuPreferences"
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, exe_path, 0, winreg.REG_SZ, "GpuPreference=2;")
+        return True
+    except OSError:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Comment-Preserving INI Config I/O
+# ---------------------------------------------------------------------------
+
+def load_ini_settings(ini_path):
+    values = dict(DEFAULT_INI_VALUES)
+    if not ini_path.is_file():
+        return values
+    try:
+        text = ini_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return values
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith((";", "#", "[")) or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        key = k.strip().lower()
+        val = v.strip()
+        if key in ("aspect", "occlusion_mode"):
+            values[key] = val.lower() if key == "occlusion_mode" else val
+        elif key in DEFAULT_INI_VALUES:
+            try:
+                values[key] = int(val)
+            except ValueError:
+                pass
+    return values
+
+
+def save_ini_settings(ini_path, values, template_path=None):
+    source_text = None
+    if ini_path.is_file():
+        source_text = ini_path.read_text(encoding="utf-8", errors="replace")
+    elif template_path is not None and template_path.is_file():
+        source_text = template_path.read_text(encoding="utf-8", errors="replace")
+
+    updates = {k: str(v) for k, v in values.items() if k in KEY_SECTIONS}
+    written = set()
+    out_lines = []
+
+    if source_text is not None:
+        current_section = ""
+        lines = source_text.splitlines()
+
+        def flush_section(sec):
+            for k, val in updates.items():
+                if k not in written and KEY_SECTIONS.get(k) == sec:
+                    out_lines.append(f"{k}={val}")
+                    written.add(k)
+
+        for raw in lines:
+            stripped = raw.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                if current_section:
+                    flush_section(current_section)
+                current_section = stripped[1:-1].strip()
+                out_lines.append(raw)
+                continue
+            if stripped and not stripped.startswith((";", "#")) and "=" in stripped:
+                raw_k, _ = stripped.split("=", 1)
+                lk = raw_k.strip().lower()
+                if lk in updates:
+                    out_lines.append(f"{lk}={updates[lk]}")
+                    written.add(lk)
+                    continue
+            out_lines.append(raw)
+        if current_section:
+            flush_section(current_section)
+
+    missing_by_section = {}
+    for k, val in updates.items():
+        if k not in written:
+            sec = KEY_SECTIONS.get(k, "Graphics")
+            missing_by_section.setdefault(sec, []).append((k, val))
+    for sec, pairs in missing_by_section.items():
+        if out_lines and out_lines[-1].strip():
+            out_lines.append("")
+        out_lines.append(f"[{sec}]")
+        for k, val in pairs:
+            out_lines.append(f"{k}={val}")
+
+    ini_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = ini_path.with_suffix(ini_path.suffix + ".tmp")
+    tmp.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+    os.replace(tmp, ini_path)
+
+
 def run_game(install):
     executable = install / RUNTIME
     if not executable.is_file():
         raise SetupError("The game executable is missing. Extract the complete release ZIP.")
-    ctypes.windll.kernel32.SetDllDirectoryW(None)
+    if sys.platform == "win32":
+        ctypes.windll.kernel32.SetDllDirectoryW(None)
     template = install / "bf2_recomp.default.ini"
-    if template.is_file():
-        try:
-            with (install / "bf2_recomp.ini").open("xb") as config:
-                config.write(template.read_bytes())
-        except FileExistsError:
-            pass
+    ini_path = install / "bf2_recomp.ini"
+    if not ini_path.is_file():
+        hw = detect_hardware()
+        rec = recommend_settings(hw)
+        ensure_high_perf_gpu_preference(install, hw)
+        save_ini_settings(ini_path, rec["settings"], template if template.is_file() else None)
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     with (install / "stdout.txt").open("wb") as stdout, (install / "stderr.txt").open("wb") as stderr:
         return subprocess.Popen(
             [str(executable)], cwd=install, stdin=subprocess.DEVNULL,
-            stdout=stdout, stderr=stderr, creationflags=subprocess.CREATE_NO_WINDOW,
+            stdout=stdout, stderr=stderr, creationflags=flags,
         )
 
 
-def player_setup(install):
-    root = tk.Tk()
-    root.title("Battlefront II Setup")
-    root.resizable(False, False)
+def _apply_dark_titlebar(window):
+    if sys.platform != "win32":
+        return
+    try:
+        window.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(window.winfo_id())
+        val = ctypes.c_int(1)
+        for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (Win11 / older Win10)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val), ctypes.sizeof(val))
+    except Exception:
+        pass
 
+
+def _make_button(parent, text, command, bg=BG_CTRL, fg=FG_HI, hover_bg=BG_CTRL_HOV,
+                 font=("Segoe UI", 9, "bold"), padx=12, pady=6, border=BORDER, state="normal"):
+    btn = tk.Button(
+        parent, text=text, command=command,
+        bg=bg, fg=fg, activeforeground=fg, activebackground=hover_bg,
+        disabledforeground="#64748B", relief="flat", bd=0,
+        highlightthickness=1, highlightbackground=border, highlightcolor=ACCENT_CYAN,
+        font=font, padx=padx, pady=pady, cursor="hand2" if state == "normal" else "arrow",
+        state=state,
+    )
+
+    def _enter(_):
+        if str(btn["state"]) != "disabled":
+            btn.configure(bg=hover_bg)
+
+    def _leave(_):
+        if str(btn["state"]) != "disabled":
+            btn.configure(bg=bg)
+
+    btn.bind("<Enter>", _enter)
+    btn.bind("<Leave>", _leave)
+    return btn
+
+
+def player_setup(install, quick_launch=False):
     if not (install / RUNTIME).is_file():
+        root = tk.Tk()
         root.withdraw()
-        messagebox.showerror("Battlefront II Setup", "Extract the complete release ZIP, then open Play Battlefront II.", parent=root)
+        messagebox.showerror("Battlefront II Launcher",
+                             "Extract the complete release ZIP, then open Play Battlefront II.", parent=root)
         root.destroy()
         return 1
-    if has_game_files(install / "game_files") or has_game_files(install):
-        root.withdraw()
+
+    imported = install / "game_files"
+    disc_present = has_game_files(imported) or has_game_files(install)
+
+    if quick_launch and disc_present:
         try:
-            imported = install / "game_files"
             existing = imported if has_game_files(imported) else install
             with (existing / "default.xbe").open("rb") as xbe:
                 verify_xbe(file_digest(xbe, "sha256").hexdigest())
             process = run_game(install)
-        except (OSError, SetupError) as error:
-            messagebox.showerror("Could not start Battlefront II", str(error), parent=root)
-            root.destroy()
-            return 1
-        root.destroy()
-        return process.wait()
+            return process.wait()
+        except (OSError, SetupError):
+            pass
 
-    panel = ttk.Frame(root, padding=24)
-    panel.pack(fill="both", expand=True)
-    ttk.Label(panel, text="Choose your Xbox disc", font=("Segoe UI", 15, "bold")).pack(anchor="w")
-    ttk.Label(
-        panel,
-        text="Select your Battlefront II (2005) ISO or extracted disc folder.\n"
-             "Setup copies the game files and then starts the game.",
-        padding=(0, 8, 0, 16),
-    ).pack(anchor="w")
-    controls = ttk.Frame(panel)
-    controls.pack(fill="x")
-    status = tk.StringVar(value="")
-    ttk.Label(panel, textvariable=status, wraplength=410, padding=(0, 12, 0, 4)).pack(anchor="w")
-    progress = ttk.Progressbar(panel, maximum=1.0)
-    progress.pack(fill="x")
+    ini_path = install / "bf2_recomp.ini"
+    template_path = install / "bf2_recomp.default.ini"
+    hw = detect_hardware()
+    rec = recommend_settings(hw)
+    auto_tuned_now = False
+
+    if not ini_path.is_file():
+        ensure_high_perf_gpu_preference(install, hw)
+        save_ini_settings(ini_path, rec["settings"], template_path if template_path.is_file() else None)
+        current_vals = dict(DEFAULT_INI_VALUES)
+        current_vals.update(rec["settings"])
+        auto_tuned_now = True
+    else:
+        current_vals = load_ini_settings(ini_path)
+        if hw.get("has_hybrid_gpu"):
+            ensure_high_perf_gpu_preference(install, hw)
+
+    root = tk.Tk()
+    root.title(f"Star Wars: Battlefront II — Launcher ({APP_VERSION})")
+    root.configure(bg=BG_ROOT)
+    root.resizable(False, False)
+
+    # Dark ttk styling for Comboboxes and Progressbar
+    style = ttk.Style(root)
+    try:
+        style.theme_use("clam")
+    except tk.TclError:
+        pass
+    style.configure("Holo.TCombobox",
+                    fieldbackground=BG_CTRL, background=BG_CTRL, foreground=FG_HI,
+                    arrowcolor=ACCENT_CYAN, bordercolor=BORDER, lightcolor=BG_CTRL, darkcolor=BG_CTRL,
+                    padding=4)
+    style.map("Holo.TCombobox",
+              fieldbackground=[("readonly", BG_CTRL)],
+              selectbackground=[("readonly", BG_CTRL)],
+              selectforeground=[("readonly", FG_HI)],
+              bordercolor=[("focus", ACCENT_CYAN)])
+    root.option_add("*TCombobox*Listbox.background", BG_CTRL)
+    root.option_add("*TCombobox*Listbox.foreground", FG_HI)
+    root.option_add("*TCombobox*Listbox.selectBackground", ACCENT_CYAN_DK)
+    root.option_add("*TCombobox*Listbox.selectForeground", FG_HI)
+    style.configure("Holo.Horizontal.TProgressbar",
+                    troughcolor=BG_CTRL, background=ACCENT_CYAN, bordercolor=BORDER, thickness=10)
+
+    # Header Banner
+    header = tk.Frame(root, bg=BG_HEADER, height=68)
+    header.pack(fill="x")
+    tk.Frame(header, bg=ACCENT_CYAN, width=4).pack(side="left", fill="y")
+    h_text = tk.Frame(header, bg=BG_HEADER, padx=16, pady=12)
+    h_text.pack(side="left", fill="both", expand=True)
+    tk.Label(h_text, text="STAR WARS: BATTLEFRONT II", bg=BG_HEADER, fg=FG_HI,
+             font=("Segoe UI", 15, "bold")).pack(anchor="w")
+    tk.Label(h_text, text=f"NATIVE PC RECOMPILATION  //  {APP_VERSION}  //  TACTICAL LAUNCHER",
+             bg=BG_HEADER, fg=ACCENT_CYAN_HI, font=("Segoe UI", 8, "bold")).pack(anchor="w")
+
+    badge_col = ACCENT_EMERALD if disc_present else ACCENT_AMBER
+    badge_txt = "DISC READY" if disc_present else "IMPORT NEEDED"
+    status_badge = tk.Label(header, text=badge_txt, bg=BG_CTRL, fg=badge_col,
+                            font=("Segoe UI", 8, "bold"), padx=10, pady=4,
+                            highlightthickness=1, highlightbackground=badge_col)
+    status_badge.pack(side="right", padx=18)
+    tk.Frame(root, bg=ACCENT_CYAN, height=1).pack(fill="x")
+
+    body = tk.Frame(root, bg=BG_ROOT, padx=18, pady=14)
+    body.pack(fill="both", expand=True)
+
+    # Toast / feedback status line
+    toast_var = tk.StringVar(
+        value="First launch detected: optimal settings auto-applied for your PC." if auto_tuned_now else ""
+    )
+
+    def make_card(parent, title, accent=ACCENT_CYAN):
+        card = tk.Frame(parent, bg=BG_CARD, highlightthickness=1, highlightbackground=BORDER)
+        card.pack(fill="x", pady=(0, 10))
+        hdr = tk.Frame(card, bg="#142033", padx=10, pady=5)
+        hdr.pack(fill="x")
+        tk.Frame(hdr, bg=accent, width=3, height=14).pack(side="left", padx=(0, 8))
+        tk.Label(hdr, text=title, bg="#142033", fg=ACCENT_CYAN_HI,
+                 font=("Segoe UI", 8, "bold")).pack(side="left")
+        inner = tk.Frame(card, bg=BG_CARD, padx=12, pady=10)
+        inner.pack(fill="x")
+        return inner, hdr
+
+    # Card 1: Hardware Profile & Auto-Tune
+    hw_inner, hw_hdr = make_card(body, "SYSTEM PROFILE & AUTO-TUNE")
+    tier_color = {
+        "PERFORMANCE": ACCENT_EMERALD,
+        "BALANCED": ACCENT_CYAN,
+        "HIGH": ACCENT_CYAN_HI,
+        "ULTRA": ACCENT_AMBER,
+    }.get(rec["tier"], ACCENT_CYAN)
+    tk.Label(hw_hdr, text=f"RECOMMENDED: {rec['label'].upper()}", bg=BG_CTRL, fg=tier_color,
+             font=("Segoe UI", 7, "bold"), padx=8, pady=2,
+             highlightthickness=1, highlightbackground=tier_color).pack(side="right")
+
+    specs_grid = tk.Frame(hw_inner, bg=BG_CARD)
+    specs_grid.pack(fill="x")
+    vram_str = f"{hw['primary_vram_mb']} MB" if hw["primary_vram_mb"] > 0 else "Shared"
+    gpu_tag = "Discrete" if hw["primary_is_discrete"] else "Integrated"
+    spec_rows = [
+        ("CPU", f"{hw['cpu_name']}  ({hw['cpu_cores']}C / {hw['cpu_threads']}T{'  AVX2' if hw['cpu_avx2'] else ''})"),
+        ("GPU", f"{hw['primary_gpu']}  ({vram_str}, {gpu_tag})"),
+        ("RAM / DISPLAY", f"{hw['ram_gb']:.1f} GB RAM  |  {hw['screen_w']}x{hw['screen_h']} @ {hw['refresh_hz']} Hz"),
+    ]
+    for r_idx, (lbl, val) in enumerate(spec_rows):
+        tk.Label(specs_grid, text=lbl, bg=BG_CARD, fg=FG_DIM, width=14, anchor="w",
+                 font=("Segoe UI", 8, "bold")).grid(row=r_idx, column=0, sticky="w", pady=1)
+        tk.Label(specs_grid, text=val, bg=BG_CARD, fg=FG_HI, anchor="w",
+                 font=("Segoe UI", 8)).grid(row=r_idx, column=1, sticky="w", pady=1)
+
+    rec_bar = tk.Frame(hw_inner, bg=BG_CARD)
+    rec_bar.pack(fill="x", pady=(8, 0))
+    tk.Label(rec_bar, text=rec["reason"], bg=BG_CARD, fg=FG_MID,
+             font=("Segoe UI", 8)).pack(side="left")
+
+    # Card 2: Quick Display & Performance Settings
+    cfg_inner, _ = make_card(body, "DISPLAY, PERFORMANCE & AUDIO")
+    grid = tk.Frame(cfg_inner, bg=BG_CARD)
+    grid.pack(fill="x")
+    grid.columnconfigure(1, weight=1)
+    grid.columnconfigure(3, weight=1)
+
+    res_choices = ["1x (640x480)", "2x (1280x960 HD)", "3x (1920x1440 QHD)", "4x (2560x1920 4K)"]
+    mode_choices = [DISPLAY_MODE_LABELS[0], DISPLAY_MODE_LABELS[1], DISPLAY_MODE_LABELS[2]]
+    win_choices = [f"{w}x{h}" for (w, h) in WINDOW_SIZE_PRESETS]
+    occ_choices = ["Fast (60 FPS)", "Exact (GPU)"]
+    fps_choices = ["Uncapped" if v == 0 else f"{v} FPS" for v in FPS_CAP_CHOICES]
+    buf_choices = [f"{v} buffers" for v in AUDIO_BUF_CHOICES]
+
+    res_var = tk.StringVar()
+    mode_var = tk.StringVar()
+    win_var = tk.StringVar()
+    aspect_var = tk.StringVar()
+    occ_var = tk.StringVar()
+    fps_var = tk.StringVar()
+    buf_var = tk.StringVar()
+    cas_var = tk.BooleanVar()
+    vsync_var = tk.BooleanVar()
+    hrtf_var = tk.BooleanVar()
+    hud_var = tk.BooleanVar()
+
+    def apply_dict_to_vars(vals):
+        rs = max(1, min(4, int(vals.get("res_scale", 2))))
+        res_var.set(res_choices[rs - 1])
+        fm = max(0, min(2, int(vals.get("fullscreen", 0))))
+        mode_var.set(DISPLAY_MODE_LABELS[fm])
+        ww, wh = int(vals.get("window_width", 1280)), int(vals.get("window_height", 720))
+        wstr = f"{ww}x{wh}"
+        win_var.set(wstr if wstr in win_choices else "1280x720")
+        asp = str(vals.get("aspect", "16:9"))
+        aspect_var.set(asp if asp in ASPECT_CHOICES else "16:9")
+        occ_var.set("Fast (60 FPS)" if str(vals.get("occlusion_mode", "exact")).lower() in ("conservative", "1") else "Exact (GPU)")
+        fl = int(vals.get("fps_limit", 0))
+        fps_var.set("Uncapped" if fl == 0 else (f"{fl} FPS" if fl in FPS_CAP_CHOICES else "60 FPS"))
+        ab = int(vals.get("audio_buffer_count", 8))
+        best_ab = min(AUDIO_BUF_CHOICES, key=lambda x: abs(x - ab))
+        buf_var.set(f"{best_ab} buffers")
+        cas_var.set(bool(int(vals.get("cas", 1))))
+        vsync_var.set(bool(int(vals.get("vsync", 0))))
+        hrtf_var.set(bool(int(vals.get("audio_hrtf", 1))))
+        hud_var.set(bool(int(vals.get("show_fps", 1))))
+
+    def vars_to_dict():
+        rs = res_choices.index(res_var.get()) + 1 if res_var.get() in res_choices else 2
+        fm = next((k for k, v in DISPLAY_MODE_LABELS.items() if v == mode_var.get()), 0)
+        try:
+            ww_s, wh_s = win_var.get().split("x", 1)
+            ww, wh = int(ww_s), int(wh_s)
+        except ValueError:
+            ww, wh = 1280, 720
+        occ = "conservative" if occ_var.get().startswith("Fast") else "exact"
+        ft = fps_var.get()
+        fl = 0 if ft == "Uncapped" else int(ft.split()[0])
+        ab = int(buf_var.get().split()[0])
+        return {
+            "res_scale": rs,
+            "fullscreen": fm,
+            "window_width": ww,
+            "window_height": wh,
+            "aspect": aspect_var.get(),
+            "occlusion_mode": occ,
+            "fps_limit": fl,
+            "audio_buffer_count": ab,
+            "cas": 1 if cas_var.get() else 0,
+            "vsync": 1 if vsync_var.get() else 0,
+            "audio_hrtf": 1 if hrtf_var.get() else 0,
+            "show_fps": 1 if hud_var.get() else 0,
+        }
+
+    def add_combo(r, c, label, var, values):
+        tk.Label(grid, text=label, bg=BG_CARD, fg=FG_MID, font=("Segoe UI", 8, "bold"),
+                 anchor="w").grid(row=r, column=c * 2, sticky="w", padx=(0 if c == 0 else 16, 8), pady=4)
+        cb = ttk.Combobox(grid, textvariable=var, values=values, state="readonly",
+                          style="Holo.TCombobox", width=20, font=("Segoe UI", 8))
+        cb.grid(row=r, column=c * 2 + 1, sticky="ew", pady=4)
+        return cb
+
+    add_combo(0, 0, "Internal 3D Res", res_var, res_choices)
+    add_combo(0, 1, "Display Mode", mode_var, mode_choices)
+    add_combo(1, 0, "Window Size", win_var, win_choices)
+    add_combo(1, 1, "Aspect Ratio", aspect_var, ASPECT_CHOICES)
+    add_combo(2, 0, "Occlusion Culling", occ_var, occ_choices)
+    add_combo(2, 1, "Target FPS Cap", fps_var, fps_choices)
+    add_combo(3, 0, "Audio Buffers", buf_var, buf_choices)
+
+    chk_frame = tk.Frame(cfg_inner, bg=BG_CARD)
+    chk_frame.pack(fill="x", pady=(10, 0))
+    for text, var in (
+        ("FidelityFX CAS", cas_var),
+        ("VSync", vsync_var),
+        ("3D Audio HRTF", hrtf_var),
+        ("FPS HUD", hud_var),
+    ):
+        tk.Checkbutton(
+            chk_frame, text=text, variable=var,
+            bg=BG_CARD, fg=FG_HI, selectcolor=BG_CTRL,
+            activebackground=BG_CARD, activeforeground=ACCENT_CYAN_HI,
+            font=("Segoe UI", 8, "bold"), cursor="hand2",
+        ).pack(side="left", padx=(0, 18))
+
+    apply_dict_to_vars(current_vals)
+
+    def do_auto_tune():
+        merged = dict(current_vals)
+        merged.update(rec["settings"])
+        apply_dict_to_vars(merged)
+        gpu_ok = ensure_high_perf_gpu_preference(install, hw)
+        save_ini_settings(ini_path, merged, template_path if template_path.is_file() else None)
+        suffix = " + dGPU preference set." if gpu_ok else "."
+        toast_var.set(f"Auto-tuned to {rec['label']}{suffix}")
+
+    _make_button(rec_bar, "AUTO-TUNE FOR THIS PC", do_auto_tune,
+                 bg=BG_CTRL, fg=ACCENT_CYAN_HI, hover_bg=BG_CTRL_HOV,
+                 border=ACCENT_CYAN, padx=10, pady=4, font=("Segoe UI", 8, "bold")).pack(side="right")
+
+    # Card 3: Xbox Disc Setup
+    disc_inner, _ = make_card(body, "XBOX DISC DATA", accent=ACCENT_EMERALD if disc_present else ACCENT_AMBER)
+    disc_msg_var = tk.StringVar(
+        value="Rev 1 Xbox disc files verified in game_files — ready to deploy."
+        if disc_present else
+        "Select your original Xbox Battlefront II (2005 Rev 1) ISO or extracted folder to import."
+    )
+    tk.Label(disc_inner, textvariable=disc_msg_var, bg=BG_CARD,
+             fg=ACCENT_EMERALD if disc_present else FG_MID,
+             font=("Segoe UI", 8, "bold" if disc_present else "normal")).pack(anchor="w")
+
+    disc_controls = tk.Frame(disc_inner, bg=BG_CARD)
+    progress = ttk.Progressbar(disc_inner, maximum=1.0, style="Holo.Horizontal.TProgressbar")
+    if not disc_present:
+        disc_controls.pack(fill="x", pady=(8, 4))
+        progress.pack(fill="x", pady=(4, 0))
+
+    # Toast Feedback Label
+    toast_lbl = tk.Label(body, textvariable=toast_var, bg=BG_ROOT, fg=ACCENT_EMERALD,
+                         font=("Segoe UI", 8, "bold"), anchor="w")
+    toast_lbl.pack(fill="x", pady=(0, 6))
+
+    # Footer Actions
+    footer = tk.Frame(body, bg=BG_ROOT)
+    footer.pack(fill="x")
+
     updates = SimpleQueue()
     busy = False
     process = None
+
+    def set_disc_ready():
+        nonlocal disc_present
+        disc_present = True
+        status_badge.configure(text="DISC READY", fg=ACCENT_EMERALD, highlightbackground=ACCENT_EMERALD)
+        disc_msg_var.set("Rev 1 Xbox disc files verified in game_files — ready to deploy.")
+        disc_controls.pack_forget()
+        progress.pack_forget()
+        play_btn.configure(state="normal", cursor="hand2")
 
     def poll():
         nonlocal busy, process
@@ -200,20 +1036,24 @@ def player_setup(install):
                     progress.configure(value=value)
                     continue
                 busy = False
-                iso_button.state(["!disabled"])
-                folder_button.state(["!disabled"])
+                iso_btn.configure(state="normal")
+                folder_btn.configure(state="normal")
                 if event == "error":
-                    status.set("Import failed.")
-                    messagebox.showerror("Could not set up Battlefront II", value, parent=root)
+                    toast_lbl.configure(fg=ACCENT_CRIMSON)
+                    toast_var.set("Import failed.")
+                    messagebox.showerror("Could not import Battlefront II disc", value, parent=root)
                 else:
-                    process = value
-                    root.destroy()
+                    set_disc_ready()
+                    toast_lbl.configure(fg=ACCENT_EMERALD)
+                    toast_var.set("Disc import complete! Ready to play.")
                 return
         except Empty:
             root.after(60, poll)
 
     def choose(folder):
         nonlocal busy
+        if busy:
+            return
         if folder:
             selected = filedialog.askdirectory(parent=root, title="Choose your extracted Xbox disc")
         else:
@@ -223,34 +1063,79 @@ def player_setup(install):
             )
         if not selected:
             return
-
         busy = True
-        iso_button.state(["disabled"])
-        folder_button.state(["disabled"])
+        iso_btn.configure(state="disabled")
+        folder_btn.configure(state="disabled")
         progress.configure(value=0)
-        status.set("Importing game files...")
+        toast_lbl.configure(fg=ACCENT_CYAN_HI)
+        toast_var.set("Importing and verifying Xbox disc files...")
 
         def work():
             try:
-                import_disc(Path(selected), install, lambda value: updates.put(("progress", value)))
-                started = run_game(install)
+                import_disc(Path(selected), install, lambda v: updates.put(("progress", v)))
             except (OSError, SetupError, XisoError, RecursionError) as error:
                 updates.put(("error", str(error)))
             else:
-                updates.put(("done", started))
+                updates.put(("done", None))
 
         Thread(target=work, daemon=True).start()
         root.after(60, poll)
+
+    iso_btn = _make_button(disc_controls, "CHOOSE ISO IMAGE...", lambda: choose(False),
+                           bg=BG_CTRL, fg=FG_HI, border=ACCENT_CYAN)
+    iso_btn.pack(side="left", padx=(0, 8))
+    folder_btn = _make_button(disc_controls, "CHOOSE EXTRACTED FOLDER...", lambda: choose(True),
+                              bg=BG_CTRL, fg=FG_HI, border=BORDER)
+    folder_btn.pack(side="left")
+
+    def do_save():
+        save_ini_settings(ini_path, vars_to_dict(), template_path if template_path.is_file() else None)
+        toast_lbl.configure(fg=ACCENT_EMERALD)
+        toast_var.set("Settings saved to bf2_recomp.ini")
+
+    def do_reset():
+        apply_dict_to_vars(DEFAULT_INI_VALUES)
+        toast_lbl.configure(fg=ACCENT_AMBER)
+        toast_var.set("Loaded factory defaults (click Save or Play to write).")
+
+    def do_open_folder():
+        if sys.platform == "win32":
+            os.startfile(str(install))
+        else:
+            subprocess.Popen(["xdg-open", str(install)])
+
+    def do_play():
+        nonlocal process
+        if busy or not disc_present:
+            return
+        try:
+            save_ini_settings(ini_path, vars_to_dict(), template_path if template_path.is_file() else None)
+            existing = imported if has_game_files(imported) else install
+            with (existing / "default.xbe").open("rb") as xbe:
+                verify_xbe(file_digest(xbe, "sha256").hexdigest())
+            process = run_game(install)
+        except (OSError, SetupError) as error:
+            messagebox.showerror("Could not start Battlefront II", str(error), parent=root)
+            return
+        root.destroy()
+
+    play_btn = _make_button(
+        footer, "PLAY BATTLEFRONT II", do_play,
+        bg=ACCENT_CYAN, fg=BG_ROOT, hover_bg=ACCENT_CYAN_HI,
+        border=ACCENT_CYAN_HI, font=("Segoe UI", 10, "bold"),
+        padx=22, pady=8, state="normal" if disc_present else "disabled",
+    )
+    play_btn.pack(side="left", padx=(0, 10))
+    _make_button(footer, "Save Settings", do_save, padx=14, pady=8).pack(side="left", padx=(0, 8))
+    _make_button(footer, "Open Folder", do_open_folder, padx=14, pady=8).pack(side="left", padx=(0, 8))
+    _make_button(footer, "Reset Defaults", do_reset, padx=14, pady=8).pack(side="right")
 
     def close():
         if not busy:
             root.destroy()
 
-    iso_button = ttk.Button(controls, text="Choose ISO...", command=lambda: choose(False))
-    iso_button.pack(side="left", padx=(0, 8))
-    folder_button = ttk.Button(controls, text="Choose extracted folder...", command=lambda: choose(True))
-    folder_button.pack(side="left")
     root.protocol("WM_DELETE_WINDOW", close)
+    _apply_dark_titlebar(root)
     root.mainloop()
     return process.wait() if process is not None else 0
 
@@ -260,6 +1145,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--import-only", type=Path)
     parser.add_argument("--install-dir", type=Path, default=install)
+    parser.add_argument("--auto-tune", action="store_true",
+                        help="Detect hardware, write optimal bf2_recomp.ini, and exit.")
+    parser.add_argument("--quick-launch", action="store_true",
+                        help="Skip the launcher UI and start the game immediately if disc files are ready.")
     args = parser.parse_args()
     install = args.install_dir.resolve()
     if args.import_only:
@@ -269,7 +1158,27 @@ def main():
             (install / "setup-error.txt").write_text(str(error) + "\n", encoding="utf-8")
             return 1
         return 0
-    return player_setup(install)
+    if args.auto_tune:
+        hw = detect_hardware()
+        rec = recommend_settings(hw)
+        gpu_set = ensure_high_perf_gpu_preference(install, hw)
+        ini_path = install / "bf2_recomp.ini"
+        template = install / "bf2_recomp.default.ini"
+        save_ini_settings(ini_path, rec["settings"], template if template.is_file() else None)
+        summary = (
+            f"Tier: {rec['tier']} ({rec['label']})\n"
+            f"CPU: {hw['cpu_name']} ({hw['cpu_cores']}C/{hw['cpu_threads']}T)\n"
+            f"GPU: {hw['primary_gpu']} ({hw['primary_vram_mb']} MB VRAM, hybrid={hw['has_hybrid_gpu']}, dGPU_pref={gpu_set})\n"
+            f"RAM: {hw['ram_gb']:.1f} GB | Display: {hw['screen_w']}x{hw['screen_h']} @ {hw['refresh_hz']} Hz\n"
+            f"Settings: {rec['settings']}\n"
+        )
+        print(summary, end="")
+        try:
+            (install / "auto-tune.txt").write_text(summary, encoding="utf-8")
+        except OSError:
+            pass
+        return 0
+    return player_setup(install, quick_launch=args.quick_launch)
 
 
 if __name__ == "__main__":

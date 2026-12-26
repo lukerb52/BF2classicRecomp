@@ -198,13 +198,15 @@ static inline float run_svf(sv_filter *sv, float in) {
 #define HRTF_SAMPLES_PER_FRAME  NUM_SAMPLES_PER_FRAME
 #define HRTF_NUM_TAPS           31
 #define HRTF_MAX_DELAY_SAMPLES  42
-#define HRTF_BUFLEN             (HRTF_NUM_TAPS + HRTF_MAX_DELAY_SAMPLES)
+#define HRTF_BUFLEN             128
+#define HRTF_BUFMASK            127
 #define HRTF_PARAM_SMOOTH_ALPHA 0.01f
+#define HRTF_FRAME_SMOOTH_ALPHA 0.275f /* ~1 - (1 - 0.01)^32 */
 
 typedef struct {
     int buf_pos;
     struct {
-        float buf[HRTF_BUFLEN];
+        float buf[HRTF_BUFLEN * 2];
         float hrir_coeff_cur[HRTF_NUM_TAPS];
         float hrir_coeff_tar[HRTF_NUM_TAPS];
     } ch[2];
@@ -241,48 +243,56 @@ hrtf_filter_set_target_params(HrtfFilter *f, float hrir_coeff[2][HRTF_NUM_TAPS],
     }
 }
 
-static inline float hrtf_filter_smooth_param(float cur, float tar) {
-    return cur + HRTF_PARAM_SMOOTH_ALPHA * (tar - cur);
-}
-
-static inline void hrtf_filter_step_parameters(HrtfFilter *f) {
+static inline void hrtf_filter_step_parameters_frame(HrtfFilter *f) {
     for (int ch = 0; ch < 2; ch++) {
         float *cc = f->ch[ch].hrir_coeff_cur;
         float *ct = f->ch[ch].hrir_coeff_tar;
         for (int k = 0; k < HRTF_NUM_TAPS; k++) {
-            cc[k] = hrtf_filter_smooth_param(cc[k], ct[k]);
+            cc[k] += HRTF_FRAME_SMOOTH_ALPHA * (ct[k] - cc[k]);
         }
     }
-    f->itd_cur = hrtf_filter_smooth_param(f->itd_cur, f->itd_tar);
+    f->itd_cur += HRTF_FRAME_SMOOTH_ALPHA * (f->itd_tar - f->itd_cur);
 }
 
 static inline void hrtf_filter_process(HrtfFilter *f,
                                        float in[][2],
                                        float out[][2]) {
-    for (int n = 0; n < HRTF_SAMPLES_PER_FRAME; n++) {
-        hrtf_filter_step_parameters(f);
-        for (int ch = 0; ch < 2; ch++) {
-            float *buf = f->ch[ch].buf;
-            float *coeff = f->ch[ch].hrir_coeff_cur;
-            buf[f->buf_pos] = in[n][ch];
-            float d = f->itd_cur * (ch == 0 ? +1.0f : -1.0f);
-            if (d < 0.0f) d = 0.0f;
-            int di = (int)d;
-            float dfrac = d - di;
+    hrtf_filter_step_parameters_frame(f);
+    for (int ch = 0; ch < 2; ch++) {
+        float *buf = f->ch[ch].buf;
+        const float *coeff = f->ch[ch].hrir_coeff_cur;
+        float d = f->itd_cur * (ch == 0 ? +1.0f : -1.0f);
+        if (d < 0.0f) d = 0.0f;
+        int di = (int)d;
+        if (di > HRTF_MAX_DELAY_SAMPLES) di = HRTF_MAX_DELAY_SAMPLES;
+        float dfrac = d - (float)di;
+        float w0 = 1.0f - dfrac;
+        float w1 = dfrac;
+
+        /* Pre-blend the 31 HRIR taps + fractional delay lerp into 32 contiguous
+         * reversed weights matching buf[pos + HRTF_BUFLEN - di - 31 .. +31]. */
+        float w_rev[32];
+        w_rev[31] = coeff[0] * w0;
+        for (int m = 1; m < HRTF_NUM_TAPS; m++) {
+            w_rev[31 - m] = coeff[m] * w0 + coeff[m - 1] * w1;
+        }
+        w_rev[0] = coeff[HRTF_NUM_TAPS - 1] * w1;
+
+        int pos = f->buf_pos;
+        for (int n = 0; n < HRTF_SAMPLES_PER_FRAME; n++) {
+            float x = in[n][ch];
+            buf[pos] = x;
+            buf[pos + HRTF_BUFLEN] = x;
+            const float *p = &buf[pos + HRTF_BUFLEN - di - 31];
             float acc = 0.0f;
-            for (int k = 0; k < HRTF_NUM_TAPS; k++) {
-                int idx1 = (f->buf_pos - di - k + HRTF_BUFLEN) % HRTF_BUFLEN;
-                float s = buf[idx1];
-                if (dfrac > 0.0f) {
-                    int idx2 = (idx1 - 1 + HRTF_BUFLEN) % HRTF_BUFLEN;
-                    s = s * (1 - dfrac) + buf[idx2] * dfrac;
-                }
-                acc += coeff[k] * s;
+            for (int j = 0; j < 32; j++) {
+                acc += w_rev[j] * p[j];
             }
             out[n][ch] = acc;
+            pos = (pos + 1) & HRTF_BUFMASK;
         }
-        f->buf_pos = (f->buf_pos + 1) % HRTF_BUFLEN;
     }
+    f->buf_pos = (f->buf_pos + HRTF_SAMPLES_PER_FRAME) & HRTF_BUFMASK;
 }
 
 /* ============================================================

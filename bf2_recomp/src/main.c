@@ -119,6 +119,10 @@ extern int recomp_dispatch_init(void);
 extern MCPXAPUState *g_apu_state;
 
 #ifdef _WIN32
+/* Request discrete GPU on NVIDIA Optimus / AMD hybrid laptops */
+__declspec(dllexport) DWORD NvOptimusEnablement = 0x00000001;
+__declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+
 /* ── VEH crash handler ─────────────────────────────────────── */
 
 /*
@@ -376,6 +380,8 @@ static void load_recomp_ini(void)
             if (!_stricmp(k, "aspect")) set_env_if_unset("RECOMP_ASPECT", v);
             else if (!_stricmp(k, "res_scale")) set_env_if_unset("RECOMP_RES_SCALE", v);
             else if (!_stricmp(k, "window_scale")) set_env_if_unset("RECOMP_WINDOW_SCALE", v);
+            else if (!_stricmp(k, "window_width")) set_env_if_unset("RECOMP_WINDOW_WIDTH", v);
+            else if (!_stricmp(k, "window_height")) set_env_if_unset("RECOMP_WINDOW_HEIGHT", v);
             else if (!_stricmp(k, "fullscreen")) set_env_if_unset("RECOMP_FULLSCREEN", v);
             else if (!_stricmp(k, "anisotropy")) set_env_if_unset("RECOMP_ANISOTROPY", v);
             else if (!_stricmp(k, "cas")) set_env_if_unset("RECOMP_CAS", v);
@@ -383,6 +389,7 @@ static void load_recomp_ini(void)
             else if (!_stricmp(k, "gpu_vsh")) set_env_if_unset("RECOMP_GPU_VSH", v);
             else if (!_stricmp(k, "shader_cache")) set_env_if_unset("RECOMP_SHADER_CACHE", v);
             else if (!_stricmp(k, "visibility_uav")) set_env_if_unset("RECOMP_VISIBILITY_UAV", v);
+            else if (!_stricmp(k, "occlusion_mode")) set_env_if_unset("RECOMP_OCCLUSION_MODE", v);
             else if (!_stricmp(k, "pipelined_query")) set_env_if_unset("RECOMP_PIPELINED_QUERY", v);
             else if (!_stricmp(k, "pb_kick_ack")) set_env_if_unset("RECOMP_PB_KICK_ACK", v);
             else if (!_stricmp(k, "fps_limit")) set_env_if_unset("RECOMP_FPS_LIMIT", v);
@@ -400,6 +407,7 @@ static void load_recomp_ini(void)
             else if (!_stricmp(k, "save_dir")) set_env_if_unset("RECOMP_SAVE_DIR", v);
             else if (!_stricmp(k, "volume") || !_stricmp(k, "audio_volume")) set_env_if_unset("RECOMP_AUDIO_VOLUME", v);
             else if (!_stricmp(k, "audio_buffer_count")) set_env_if_unset("RECOMP_AUDIO_BUF_COUNT", v);
+            else if (!_stricmp(k, "audio_hrtf")) set_env_if_unset("RECOMP_APU_HRTF", v);
             else if (!_stricmp(k, "mute") || !_stricmp(k, "audio_mute")) set_env_if_unset("RECOMP_AUDIO_MUTE", v);
             else if (!_stricmp(k, "player_name")) set_env_if_unset("RECOMP_PLAYER_NAME", v);
             else if (!_stricmp(k, "session_name")) set_env_if_unset("RECOMP_SESSION_NAME", v);

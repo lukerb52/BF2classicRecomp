@@ -224,9 +224,12 @@ static void dsp_ep_program_sync(MCPXAPUState *d)
 
     memcpy(dst, src, EP_PRAM_BOOT_BYTES);
     if (page != s_ep_loaded_page) {
-        fprintf(stderr, "[APU] EP DSP P-RAM synced from EPSADDR 0x%08X page 0x%08X (%s) -> 0xFE85A000 (word6=0x%08X)\n",
-                sge, page, mcpx_apu_phys_class(page),
-                *(const uint32_t *)(dst + 0x18u));
+        static int s_ep_sync_logs = 0;
+        if (s_ep_sync_logs++ < 2 || getenv("RECOMP_APU_TRACE")) {
+            fprintf(stderr, "[APU] EP DSP P-RAM synced from EPSADDR 0x%08X page 0x%08X (%s) -> 0xFE85A000 (word6=0x%08X)\n",
+                    sge, page, mcpx_apu_phys_class(page),
+                    *(const uint32_t *)(dst + 0x18u));
+        }
     }
     s_ep_loaded_page = page;
 }

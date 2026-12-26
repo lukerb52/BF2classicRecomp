@@ -320,6 +320,21 @@ void gpu_world_get_telemetry(double *out_fps, double *out_frame_ms,
     if (out_total_draws) *out_total_draws = world.draws;
 }
 
+void gpu_world_get_frame_history(float *out_ms, int max_count, int *out_count)
+{
+    if (out_count) *out_count = 0;
+    if (!out_ms || max_count <= 0) return;
+    out_ms[0] = (float)(s_live_frame_ms > 0.0 ? s_live_frame_ms : 0.0);
+    if (out_count) *out_count = s_live_frame_ms > 0.0 ? 1 : 0;
+}
+
+void gpu_world_get_adapter_name(char *out, size_t cap)
+{
+    if (!out || cap == 0) return;
+    strncpy(out, "OpenGL 4.3 Renderer", cap - 1);
+    out[cap - 1] = '\0';
+}
+
 static int visibility_uav_enabled(void)
 {
     static int s_en = -1;
@@ -341,14 +356,20 @@ static int visibility_uav_can_handle(const Nv2aRenderState *s)
     return 1;
 }
 
+static volatile int s_occ_mode = -1;
+
+void gpu_world_set_occlusion_conservative(int enabled)
+{
+    s_occ_mode = enabled ? 1 : 0;
+}
+
 static int occlusion_conservative(void)
 {
-    static int s_mode = -1;
-    if (s_mode < 0) {
+    if (s_occ_mode < 0) {
         const char *e = getenv("RECOMP_OCCLUSION_MODE");
-        s_mode = (e && strcmp(e, "conservative") == 0) ? 1 : 0;
+        s_occ_mode = (e && strcmp(e, "conservative") == 0) ? 1 : 0;
     }
-    return s_mode;
+    return s_occ_mode;
 }
 
 static int regions_overlap(const void *a, size_t a_size, const void *b, size_t b_size)
@@ -2240,6 +2261,9 @@ static int draw_world(const Nv2aWorldDraw *draw)
     if (world.failed || !draw->vertex_count || draw->vertex_count > MAX_VERTICES ||
         (s->blend_enable && ((constant_color && constant_alpha) || s->blend_dst == 0x308)))
         return 0;
+    if (draw->visibility && occlusion_conservative() &&
+        !(s->color_mask & 0x01010101u) && !s->depth_write && !s->stencil_enable)
+        return 1;
     if (!world.inited && !init_world())
         return 0;
 
@@ -2341,6 +2365,9 @@ static int draw_world_program(const Nv2aWorldDrawProgram *draw)
     if (world.failed || !draw->index_count ||
         (s->blend_enable && ((constant_color && constant_alpha) || s->blend_dst == 0x308)))
         return 0;
+    if (draw->visibility && occlusion_conservative() &&
+        !(s->color_mask & 0x01010101u) && !s->depth_write && !s->stencil_enable)
+        return 1;
     if (!world.inited && !init_world())
         return 0;
 

@@ -9,10 +9,14 @@ extern "C" {
 
 typedef struct {
     int   res_scale;        /* 1..4 (640x480 to 2560x1920) */
+    int   fullscreen;       /* 0 = Windowed, 1 = Borderless Fullscreen, 2 = Maximized */
+    int   window_width;     /* 320..7680 */
+    int   window_height;    /* 240..4320 */
     char  aspect[16];       /* "16:9", "4:3", "21:9", "32:9" */
     int   vsync;            /* 0 or 1 */
-    int   fps_limit;        /* 0, 60, 120, 144, 240 */
+    int   fps_limit;        /* 0, 30, 60, 90, 120, 144, 240 */
     int   cas;              /* 0 or 1 (Contrast Adaptive Sharpening) */
+    int   occlusion_fast;   /* 0 = exact GPU occlusion, 1 = conservative fast 60 FPS */
     float mouse_sens;       /* 0.1 .. 10.0 */
     float mouse_sens_x;     /* 0.1 .. 10.0 */
     float mouse_sens_y;     /* 0.1 .. 10.0 */
@@ -23,6 +27,8 @@ typedef struct {
     int   show_fps;         /* 0 or 1 */
     int   audio_volume;     /* 0 .. 100 (software APU volume percentage) */
     int   audio_mute;       /* 0 or 1 */
+    int   audio_hrtf;       /* 0 or 1 (3D spatial HRTF processing) */
+    int   audio_buffer_count; /* 2 .. 16 (host audio buffer depth) */
     char  player_name[32];  /* Network profile callsign */
     char  session_name[32]; /* Hosted LAN/System Link match title */
     int   net_port_base;    /* 0 .. 30000 (multi-instance loopback offset) */

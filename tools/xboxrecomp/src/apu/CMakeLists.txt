@@ -25,6 +25,8 @@ target_include_directories(xbox_apu PRIVATE
 if(MSVC)
     target_compile_options(xbox_apu PRIVATE
         /W3
+        /arch:AVX2
+        /fp:fast
         /wd4244  # conversion warnings (float/double/int)
         /wd4146  # unary minus on unsigned
         /wd4267  # size_t to int conversion

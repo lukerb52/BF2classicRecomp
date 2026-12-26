@@ -283,32 +283,134 @@ void xbox_FramebufferWindowFrameStats(uint32_t draws)
     InterlockedExchange(&s_frame_draws, (LONG)draws);
 }
 
+static int           s_display_mode = 0; /* 0=windowed, 1=borderless fullscreen, 2=maximized */
+static RECT          s_saved_rect;
+static LONG_PTR      s_saved_style = WS_OVERLAPPEDWINDOW;
+static int           s_saved_valid = 0;
+static SRWLOCK       s_display_lock = SRWLOCK_INIT;
+static volatile LONG s_display_dirty = 0;
+static int           s_pending_display_mode = 0;
+static int           s_pending_client_w = 0;
+static int           s_pending_client_h = 0;
+
+static void fb_apply_display_on_thread(HWND h, int mode, int client_w, int client_h)
+{
+    if (!h)
+        return;
+    if (mode < 0) mode = 0;
+    if (mode > 2) mode = 2;
+
+    if (mode == 1) {
+        if (s_display_mode == 1)
+            return;
+        MONITORINFO mi;
+        mi.cbSize = sizeof mi;
+        if (!GetMonitorInfoA(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi))
+            return;
+        WINDOWPLACEMENT wp;
+        wp.length = sizeof wp;
+        if (GetWindowPlacement(h, &wp)) {
+            s_saved_rect = wp.rcNormalPosition;
+            s_saved_valid = 1;
+        } else {
+            GetWindowRect(h, &s_saved_rect);
+            s_saved_valid = 1;
+        }
+        s_saved_style = WS_OVERLAPPEDWINDOW;
+        if (IsZoomed(h))
+            ShowWindow(h, SW_RESTORE);
+        SetWindowLongPtrA(h, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+        SetWindowPos(h, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
+                     mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
+                     SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        s_display_mode = 1;
+    } else if (mode == 2) {
+        if (s_display_mode == 2 && IsZoomed(h))
+            return;
+        if (s_display_mode == 1) {
+            SetWindowLongPtrA(h, GWL_STYLE, s_saved_style | WS_VISIBLE);
+            SetWindowPos(h, NULL, 0, 0, 0, 0,
+                         SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+        }
+        ShowWindow(h, SW_MAXIMIZE);
+        s_display_mode = 2;
+    } else {
+        if (s_display_mode == 0) {
+            if (client_w < 320 || client_h < 240)
+                return;
+            RECT cur;
+            if (GetClientRect(h, &cur) &&
+                (cur.right - cur.left) == client_w &&
+                (cur.bottom - cur.top) == client_h)
+                return;
+        }
+        if (s_display_mode == 1) {
+            SetWindowLongPtrA(h, GWL_STYLE, s_saved_style | WS_VISIBLE);
+        }
+        if (IsZoomed(h))
+            ShowWindow(h, SW_RESTORE);
+        if (client_w >= 320 && client_h >= 240) {
+            MONITORINFO mi;
+            RECT work = { 0, 0, 1920, 1080 };
+            mi.cbSize = sizeof mi;
+            if (GetMonitorInfoA(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi))
+                work = mi.rcWork;
+            RECT r = { 0, 0, client_w, client_h };
+            AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+            LONG ow = r.right - r.left;
+            LONG oh = r.bottom - r.top;
+            LONG x = work.left + ((work.right - work.left) - ow) / 2;
+            LONG y = work.top + ((work.bottom - work.top) - oh) / 2;
+            if (x < work.left) x = work.left;
+            if (y < work.top) y = work.top;
+            SetWindowPos(h, NULL, x, y, ow, oh,
+                         SWP_FRAMECHANGED | SWP_NOZORDER | SWP_SHOWWINDOW);
+        } else if (s_saved_valid) {
+            SetWindowPos(h, NULL, s_saved_rect.left, s_saved_rect.top,
+                         s_saved_rect.right - s_saved_rect.left,
+                         s_saved_rect.bottom - s_saved_rect.top,
+                         SWP_FRAMECHANGED | SWP_NOZORDER | SWP_SHOWWINDOW);
+        } else {
+            SetWindowPos(h, NULL, 0, 0, 0, 0,
+                         SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW);
+        }
+        s_display_mode = 0;
+    }
+}
+
+void xbox_FramebufferWindowApplyDisplay(int mode, int client_w, int client_h)
+{
+    AcquireSRWLockExclusive(&s_display_lock);
+    s_pending_display_mode = mode;
+    s_pending_client_w = client_w;
+    s_pending_client_h = client_h;
+    InterlockedExchange(&s_display_dirty, 1);
+    ReleaseSRWLockExclusive(&s_display_lock);
+}
+
+int xbox_FramebufferWindowGetMode(void)
+{
+    return s_display_mode;
+}
+
+void xbox_FramebufferWindowGetClientSize(int *out_w, int *out_h)
+{
+    RECT r;
+    if (s_hwnd && GetClientRect(s_hwnd, &r) && r.right > r.left && r.bottom > r.top) {
+        if (out_w) *out_w = (int)(r.right - r.left);
+        if (out_h) *out_h = (int)(r.bottom - r.top);
+    } else {
+        if (out_w) *out_w = 1280;
+        if (out_h) *out_h = 720;
+    }
+}
+
 /* Alt+Enter / F11: borderless fullscreen on the window's monitor, and back.
  * (DXGI's own Alt+Enter, exclusive mode at the frame's 640x480, is off --
  * gpu_present.c; both presenters letterbox to any size.) */
 static void fb_toggle_fullscreen(HWND h)
 {
-    static int full;
-    static RECT saved;
-    static LONG_PTR saved_style;
-    if (!full) {
-        MONITORINFO mi;
-        mi.cbSize = sizeof mi;
-        if (!GetMonitorInfoA(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi))
-            return;
-        GetWindowRect(h, &saved);
-        saved_style = GetWindowLongPtrA(h, GWL_STYLE);
-        SetWindowLongPtrA(h, GWL_STYLE, (saved_style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP);
-        SetWindowPos(h, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
-                     mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
-                     SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-        full = 1;
-    } else {
-        SetWindowLongPtrA(h, GWL_STYLE, saved_style);
-        SetWindowPos(h, NULL, saved.left, saved.top, saved.right - saved.left,
-                     saved.bottom - saved.top, SWP_FRAMECHANGED | SWP_NOZORDER | SWP_SHOWWINDOW);
-        full = 0;
-    }
+    fb_apply_display_on_thread(h, s_display_mode == 1 ? 0 : 1, 0, 0);
 }
 
 static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
@@ -588,9 +690,13 @@ static DWORD WINAPI fb_thread(LPVOID unused)
         /* RECOMP_WINDOW_SCALE (1-8, default 2, as in the SDL window): the
          * client area is the frame times this, made smaller until the window
          * fits the desktop work area, and centred on it. */
+        const char *ww_env = getenv("RECOMP_WINDOW_WIDTH");
+        const char *wh_env = getenv("RECOMP_WINDOW_HEIGHT");
         const char *e = getenv("RECOMP_WINDOW_SCALE");
         const char *aspect_env = getenv("RECOMP_ASPECT");
         const char *title_env = getenv("RECOMP_WINDOW_TITLE");
+        int explicit_w = ww_env ? atoi(ww_env) : 0;
+        int explicit_h = wh_env ? atoi(wh_env) : 0;
         int scale = e ? atoi(e) : 2;
         double aspect = 0.0;
         RECT work;
@@ -611,23 +717,34 @@ static DWORD WINAPI fb_thread(LPVOID unused)
         if (!SystemParametersInfoA(SPI_GETWORKAREA, 0, &work, 0)) {
             work.left = work.top = 0; work.right = 1920; work.bottom = 1080;
         }
-        for (;; scale--) {
-            LONG cw = (LONG)s_fb_width * scale;
-            LONG ch = aspect > 0.0 ? (LONG)(cw / aspect + 0.5) : (LONG)s_fb_height * scale;
+        if (explicit_w >= 320 && explicit_h >= 240) {
             r.left = 0; r.top = 0;
-            r.right = cw; r.bottom = ch;
+            r.right = explicit_w; r.bottom = explicit_h;
             AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
-            if (scale <= 1 || (r.right - r.left <= work.right - work.left
-                               && r.bottom - r.top <= work.bottom - work.top))
-                break;
+        } else {
+            for (;; scale--) {
+                LONG cw = (LONG)s_fb_width * scale;
+                LONG ch = aspect > 0.0 ? (LONG)(cw / aspect + 0.5) : (LONG)s_fb_height * scale;
+                r.left = 0; r.top = 0;
+                r.right = cw; r.bottom = ch;
+                AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+                if (scale <= 1 || (r.right - r.left <= work.right - work.left
+                                   && r.bottom - r.top <= work.bottom - work.top))
+                    break;
+            }
         }
-        hwnd = CreateWindowExA(0, "XboxRecompFramebuffer",
-                               (title_env && *title_env) ? title_env : "Xbox Recomp - Framebuffer",
-                               WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                               work.left + ((work.right - work.left) - (r.right - r.left)) / 2,
-                               work.top + ((work.bottom - work.top) - (r.bottom - r.top)) / 2,
-                               r.right - r.left, r.bottom - r.top,
-                               NULL, NULL, GetModuleHandleA(NULL), NULL);
+        {
+            LONG wx = work.left + ((work.right - work.left) - (r.right - r.left)) / 2;
+            LONG wy = work.top + ((work.bottom - work.top) - (r.bottom - r.top)) / 2;
+            if (wx < work.left) wx = work.left;
+            if (wy < work.top) wy = work.top;
+            hwnd = CreateWindowExA(0, "XboxRecompFramebuffer",
+                                   (title_env && *title_env) ? title_env : "Xbox Recomp - Framebuffer",
+                                   WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                   wx, wy,
+                                   r.right - r.left, r.bottom - r.top,
+                                   NULL, NULL, GetModuleHandleA(NULL), NULL);
+        }
     }
     if (!hwnd) {
         InterlockedExchange(&s_fb_running, 0);
@@ -640,8 +757,11 @@ static DWORD WINAPI fb_thread(LPVOID unused)
     hdc = GetDC(hwnd);
     {
         const char *fs = getenv("RECOMP_FULLSCREEN");
-        if (fs && *fs && *fs != '0')
-            fb_toggle_fullscreen(hwnd);
+        if (fs && *fs) {
+            int fs_mode = atoi(fs);
+            if (fs_mode == 1 || fs_mode == 2)
+                fb_apply_display_on_thread(hwnd, fs_mode, 0, 0);
+        }
     }
 
     memset(&bi, 0, sizeof(bi));
@@ -674,6 +794,15 @@ static DWORD WINAPI fb_thread(LPVOID unused)
             memcpy(title_buf, s_pending_title, sizeof(title_buf));
             ReleaseSRWLockShared(&s_title_lock);
             SetWindowTextA(hwnd, title_buf);
+        }
+        if (InterlockedExchange(&s_display_dirty, 0)) {
+            int mode, cw, ch;
+            AcquireSRWLockShared(&s_display_lock);
+            mode = s_pending_display_mode;
+            cw = s_pending_client_w;
+            ch = s_pending_client_h;
+            ReleaseSRWLockShared(&s_display_lock);
+            fb_apply_display_on_thread(hwnd, mode, cw, ch);
         }
         if (s_direct_present_active) {
             /* Direct swapchain presentation active on GPU: do not blit from CPU */

@@ -26,7 +26,7 @@
 enum {
     WIDTH = NV2A_WORLD_WIDTH, HEIGHT = NV2A_WORLD_HEIGHT,
     MAX_VERTICES = 6144, COLOR_SLOTS = 6, DEPTH_SLOTS = 4,
-    TEXTURE_SLOTS = 256, SAMPLER_SLOTS = 48, BLEND_SLOTS = 48, STENCIL_STATES = 48,
+    TEXTURE_SLOTS = 512, SAMPLER_SLOTS = 48, BLEND_SLOTS = 48, STENCIL_STATES = 48,
     QUERY_SLOTS = 1024, REPORT_EVENTS = QUERY_SLOTS * 3, VISIBILITY_SLOTS = 4096
 };
 
@@ -252,6 +252,11 @@ static double s_live_fps = 0.0;
 static double s_live_frame_ms = 0.0;
 static uint32_t s_last_draws_in_frame = 0;
 
+static char s_adapter_name[128] = "Direct3D 11 GPU";
+static float s_frame_hist_ms[64];
+static uint32_t s_frame_hist_pos = 0;
+static uint32_t s_frame_hist_count = 0;
+
 void gpu_world_get_telemetry(double *out_fps, double *out_frame_ms,
                              uint32_t *out_res_scale, uint32_t *out_draws_in_frame,
                              uint64_t *out_total_draws)
@@ -261,6 +266,25 @@ void gpu_world_get_telemetry(double *out_fps, double *out_frame_ms,
     if (out_res_scale) *out_res_scale = world_res_scale();
     if (out_draws_in_frame) *out_draws_in_frame = s_last_draws_in_frame;
     if (out_total_draws) *out_total_draws = world.draws;
+}
+
+void gpu_world_get_frame_history(float *out_ms, int max_count, int *out_count)
+{
+    if (out_count) *out_count = 0;
+    if (!out_ms || max_count <= 0) return;
+    int n = (int)s_frame_hist_count;
+    if (n > max_count) n = max_count;
+    uint32_t start = (s_frame_hist_pos - (uint32_t)n) & 63u;
+    for (int i = 0; i < n; i++)
+        out_ms[i] = s_frame_hist_ms[(start + (uint32_t)i) & 63u];
+    if (out_count) *out_count = n;
+}
+
+void gpu_world_get_adapter_name(char *out, size_t cap)
+{
+    if (!out || cap == 0) return;
+    strncpy(out, s_adapter_name, cap - 1);
+    out[cap - 1] = '\0';
 }
 
 static uint32_t surface_scale(uint32_t width, uint32_t height)
@@ -1211,7 +1235,15 @@ static ID3D11ShaderResourceView *texture_for(const Nv2aWorldTexture *t, ColorSur
 
     /* Samples reject obvious changes cheaply. Multi-point uniform sampling across
      * 5 points (start, 1/4, 1/2, 3/4, end) provides 320 bits of entropy across
-     * texture extents, replacing per-draw full buffer memcmp. */
+     * texture extents, replacing per-draw full buffer memcmp for large textures.
+     * RECOMP_TEXTURE_EXACT_CMP=1 forces full memcmp for all textures. */
+    static int s_tex_exact_cmp = -1;
+    if (s_tex_exact_cmp < 0) {
+        const char *e = getenv("RECOMP_TEXTURE_EXACT_CMP");
+        s_tex_exact_cmp = (e && *e && e[0] != '0') ? 1 : 0;
+    }
+    const int do_exact_cmp = s_tex_exact_cmp || (t->byte_count <= 4096u);
+
     uint64_t sig0 = 0, sig1 = 0, sig2 = 0, sig3 = 0, sig4 = 0;
     if (t->byte_count >= 32) {
         memcpy(&sig0, t->bytes, 8);
@@ -1231,6 +1263,10 @@ static ID3D11ShaderResourceView *texture_for(const Nv2aWorldTexture *t, ColorSur
     }
 
     static TextureEntry *s_last_stage[4];
+    static TextureEntry *s_tex_hint[1024];
+    uint32_t hidx = ((d->offset >> 4) ^ (d->offset >> 14) ^ (d->width << 3) ^
+                     (d->height << 7) ^ (d->color << 11)) & 1023u;
+
     if ((unsigned)stage < 4) {
         TextureEntry *mru = s_last_stage[stage];
         if (mru && mru->view && mru->offset == d->offset && mru->width == d->width &&
@@ -1239,9 +1275,26 @@ static ID3D11ShaderResourceView *texture_for(const Nv2aWorldTexture *t, ColorSur
             mru->cube == d->cube && mru->face_stride == d->face_stride &&
             mru->sig0 == sig0 && mru->sig1 == sig1 && mru->sig2 == sig2 &&
             mru->sig3 == sig3 && mru->sig4 == sig4 &&
-            !memcmp(mru->source, t->bytes, t->byte_count)) {
+            (!do_exact_cmp || (mru->capacity >= t->byte_count && !memcmp(mru->source, t->bytes, t->byte_count)))) {
             mru->used = world.draws + 1;
+            s_tex_hint[hidx] = mru;
             return mru->view;
+        }
+    }
+
+    {
+        TextureEntry *hint = s_tex_hint[hidx];
+        if (hint && hint->view && hint->offset == d->offset && hint->width == d->width &&
+            hint->height == d->height && hint->pitch == d->pitch &&
+            hint->color == d->color && hint->byte_count == t->byte_count &&
+            hint->cube == d->cube && hint->face_stride == d->face_stride &&
+            hint->sig0 == sig0 && hint->sig1 == sig1 && hint->sig2 == sig2 &&
+            hint->sig3 == sig3 && hint->sig4 == sig4 &&
+            (!do_exact_cmp || (hint->capacity >= t->byte_count && !memcmp(hint->source, t->bytes, t->byte_count)))) {
+            hint->used = world.draws + 1;
+            if ((unsigned)stage < 4)
+                s_last_stage[stage] = hint;
+            return hint->view;
         }
     }
 
@@ -1253,16 +1306,17 @@ static ID3D11ShaderResourceView *texture_for(const Nv2aWorldTexture *t, ColorSur
             candidate->cube == d->cube && candidate->face_stride == d->face_stride &&
             candidate->sig0 == sig0 && candidate->sig1 == sig1 && candidate->sig2 == sig2 &&
             candidate->sig3 == sig3 && candidate->sig4 == sig4 &&
-            !memcmp(candidate->source, t->bytes, t->byte_count)) {
+            (!do_exact_cmp || (candidate->capacity >= t->byte_count && !memcmp(candidate->source, t->bytes, t->byte_count)))) {
             candidate->used = world.draws + 1;
             if ((unsigned)stage < 4)
                 s_last_stage[stage] = candidate;
+            s_tex_hint[hidx] = candidate;
             return candidate->view;
         }
         if (!candidate->view || candidate->used < entry->used)
             entry = candidate;
     }
-    if (entry->capacity < t->byte_count) {
+    if (do_exact_cmp && entry->capacity < t->byte_count) {
         uint8_t *copy = realloc(entry->source, t->byte_count);
         if (!copy)
             return NULL;
@@ -1340,7 +1394,8 @@ static ID3D11ShaderResourceView *texture_for(const Nv2aWorldTexture *t, ColorSur
         return NULL;
     if (entry->view)
         ID3D11ShaderResourceView_Release(entry->view);
-    memcpy(entry->source, t->bytes, t->byte_count);
+    if (do_exact_cmp)
+        memcpy(entry->source, t->bytes, t->byte_count);
     entry->offset = d->offset;
     entry->width = d->width;
     entry->height = d->height;
@@ -1358,6 +1413,7 @@ static ID3D11ShaderResourceView *texture_for(const Nv2aWorldTexture *t, ColorSur
     entry->view = view;
     if ((unsigned)stage < 4)
         s_last_stage[stage] = entry;
+    s_tex_hint[hidx] = entry;
     world.uploads++;
     return view;
 }
@@ -1378,13 +1434,20 @@ static ID3D11SamplerState *sampler_for(const Nv2aWorldTexture *t)
     const uint32_t v = address_mode(t->desc.addr_v, t->border_color);
     const uint32_t border = (u == D3D11_TEXTURE_ADDRESS_BORDER || v == D3D11_TEXTURE_ADDRESS_BORDER)
                          ? t->border : 0;
+    static SamplerEntry *s_last_sampler = NULL;
+    if (s_last_sampler && s_last_sampler->sampler && s_last_sampler->u == u &&
+        s_last_sampler->v == v && s_last_sampler->border == border &&
+        s_last_sampler->linear == t->bilinear)
+        return s_last_sampler->sampler;
     D3D11_SAMPLER_DESC desc = {0};
     SamplerEntry *entry;
     for (int i = 0; i < SAMPLER_SLOTS; i++) {
         entry = &world.samplers[i];
         if (entry->sampler && entry->u == u && entry->v == v &&
-            entry->border == border && entry->linear == t->bilinear)
+            entry->border == border && entry->linear == t->bilinear) {
+            s_last_sampler = entry;
             return entry->sampler;
+        }
     }
     entry = &world.samplers[world.sampler_next++ % SAMPLER_SLOTS];
     if (entry->sampler)
@@ -1411,6 +1474,7 @@ static ID3D11SamplerState *sampler_for(const Nv2aWorldTexture *t)
     nv2a_rc_unpack(border, desc.BorderColor);
     if (!check_gpu(ID3D11Device_CreateSamplerState(world.device, &desc, &entry->sampler), "sampler"))
         return NULL;
+    s_last_sampler = entry;
     return entry->sampler;
 }
 
@@ -1455,11 +1519,18 @@ static ID3D11BlendState *blend_for(const Nv2aRenderState *s)
     BlendEntry *entry;
     if (equation == 0x8007 || equation == 0x8008)
         src = dst = 1;
+    static BlendEntry *s_last_blend = NULL;
+    if (s_last_blend && s_last_blend->blend && s_last_blend->mode == mode &&
+        s_last_blend->src == src && s_last_blend->dst == dst &&
+        s_last_blend->equation == equation && s_last_blend->mask == s->color_mask)
+        return s_last_blend->blend;
     for (int i = 0; i < BLEND_SLOTS; i++) {
         entry = &world.blends[i];
         if (entry->blend && entry->mode == mode && entry->src == src && entry->dst == dst &&
-            entry->equation == equation && entry->mask == s->color_mask)
+            entry->equation == equation && entry->mask == s->color_mask) {
+            s_last_blend = entry;
             return entry->blend;
+        }
     }
     entry = &world.blends[world.blend_next++ % BLEND_SLOTS];
     if (entry->blend)
@@ -1477,6 +1548,7 @@ static ID3D11BlendState *blend_for(const Nv2aRenderState *s)
     if (s->color_mask & 0x00000001) r->RenderTargetWriteMask |= D3D11_COLOR_WRITE_ENABLE_BLUE;
     if (!check_gpu(ID3D11Device_CreateBlendState(world.device, &desc, &entry->blend), "blend state"))
         return NULL;
+    s_last_blend = entry;
     return entry->blend;
 }
 
@@ -2160,14 +2232,23 @@ static int queue_visibility_uav_frame(unsigned *out_staging_idx)
     return 1;
 }
 
+static volatile int s_occlusion_mode = -1;
+
+void gpu_world_set_occlusion_conservative(int enabled)
+{
+    int want = enabled ? 1 : 0;
+    if (want && world.span_active)
+        end_visibility_span();
+    s_occlusion_mode = want;
+}
+
 static int occlusion_conservative(void)
 {
-    static int s_mode = -1;
-    if (s_mode < 0) {
+    if (s_occlusion_mode < 0) {
         const char *e = getenv("RECOMP_OCCLUSION_MODE");
-        s_mode = (e && strcmp(e, "conservative") == 0) ? 1 : 0;
+        s_occlusion_mode = (e && strcmp(e, "conservative") == 0) ? 1 : 0;
     }
-    return s_mode;
+    return s_occlusion_mode;
 }
 
 static int queue_visibility_report(uint8_t *dst, uint64_t stamp, uint32_t cpu_pixels)
@@ -2237,6 +2318,9 @@ static int draw_world(const Nv2aWorldDraw *draw)
     if (world.failed || draw->vertex_count > MAX_VERTICES ||
         (s->blend_enable && ((constant_color && constant_alpha) || s->blend_dst == 0x308)))
         return 0;
+    if (draw->visibility && occlusion_conservative() &&
+        !(s->color_mask & 0x01010101u) && !s->depth_write && !s->stencil_enable)
+        return 1;
     if (!world.device && !init_world())
         return 0;
     Nv2aWorldRegion incompatible[5];
@@ -2524,12 +2608,71 @@ release_bindings:
     return submitted;
 }
 
+enum { VSH_SPAN_CACHE_SIZE = 256, VSH_SPAN_HASH_SIZE = 512 };
+typedef struct {
+    const void *ptr;
+    uint32_t bytes;
+    uint64_t sig0, sig1, sig2, sig3, sig4;
+    UINT base;
+} VshSpanCacheEntry;
+
+static VshSpanCacheEntry s_vsh_span_cache[VSH_SPAN_CACHE_SIZE];
+static int16_t s_vsh_span_hash[VSH_SPAN_HASH_SIZE];
+static unsigned s_vsh_span_count = 0;
+static unsigned s_vsh_span_next = 0;
+
+static void vsh_span_cache_reset(void)
+{
+    s_vsh_span_count = 0;
+    s_vsh_span_next = 0;
+    memset(s_vsh_span_hash, -1, sizeof s_vsh_span_hash);
+}
+
+static inline uint32_t vsh_span_hash_key(const void *ptr, uint32_t bytes, uint64_t sig0)
+{
+    uint64_t h = (uint64_t)(uintptr_t)ptr ^ ((uint64_t)bytes << 17) ^ sig0;
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return (uint32_t)(h & (VSH_SPAN_HASH_SIZE - 1));
+}
+
+enum { VSH_IB_CACHE_SIZE = 128, VSH_IB_HASH_SIZE = 256 };
+typedef struct {
+    uint32_t count;
+    uint64_t sig0, sig1, sig2;
+    UINT start;
+} VshIbCacheEntry;
+
+static VshIbCacheEntry s_vsh_ib_cache[VSH_IB_CACHE_SIZE];
+static int16_t s_vsh_ib_hash[VSH_IB_HASH_SIZE];
+static unsigned s_vsh_ib_count = 0;
+static unsigned s_vsh_ib_next = 0;
+
+static void vsh_ib_cache_reset(void)
+{
+    s_vsh_ib_count = 0;
+    s_vsh_ib_next = 0;
+    memset(s_vsh_ib_hash, -1, sizeof s_vsh_ib_hash);
+}
+
+static inline uint32_t vsh_ib_hash_key(uint32_t count, uint64_t sig0, uint64_t sig1, uint64_t sig2)
+{
+    uint64_t h = ((uint64_t)count << 29) ^ sig0 ^ (sig1 * 0x9e3779b97f4a7c15ULL) ^ (sig2 >> 7);
+    h ^= h >> 33;
+    h *= 0xc4ceb9fe1a85ec53ULL;
+    h ^= h >> 33;
+    return (uint32_t)(h & (VSH_IB_HASH_SIZE - 1));
+}
+
 static int update_vsh_buffer(VshBuffer *vb, UINT count, UINT stride, const void *data, UINT *out_base)
 {
     UINT alloc_count = count ? count : 1;
     if (out_base)
         *out_base = 0;
     if (!vb->buffer || vb->capacity < alloc_count || vb->stride != stride) {
+        if (vb == &world.vsh_words)
+            vsh_span_cache_reset();
         if (vb->view) {
             ID3D11ShaderResourceView_Release(vb->view);
             vb->view = NULL;
@@ -2578,6 +2721,8 @@ static int update_vsh_buffer(VshBuffer *vb, UINT count, UINT stride, const void 
             base = vb->write_pos;
         } else {
             map_type = D3D11_MAP_WRITE_DISCARD;
+            if (vb == &world.vsh_words)
+                vsh_span_cache_reset();
             vb->write_pos = 0;
             vb->last_bytes = 0;
             base = 0;
@@ -2611,7 +2756,7 @@ static int upload_vsh_indices(UINT count, const uint32_t *indices, UINT *out_sta
             world.vsh_ib = NULL;
         }
         world.bound_ib = NULL;
-        UINT cap = world.vsh_ib_cap ? world.vsh_ib_cap * 2 : 65536;
+        UINT cap = world.vsh_ib_cap ? world.vsh_ib_cap * 2 : 262144;
         if (cap < alloc_count)
             cap = alloc_count;
         D3D11_BUFFER_DESC desc = {0};
@@ -2623,8 +2768,31 @@ static int upload_vsh_indices(UINT count, const uint32_t *indices, UINT *out_sta
             return 0;
         world.vsh_ib_cap = cap;
         world.vsh_ib_pos = 0;
+        vsh_ib_cache_reset();
     }
     if (indices && count > 0) {
+        int can_cache_ib = (count >= 24);
+        uint64_t sig0 = 0, sig1 = 0, sig2 = 0;
+        uint32_t hslot = 0;
+        if (can_cache_ib) {
+            memcpy(&sig0, indices, 8);
+            memcpy(&sig1, indices + (count >> 1) - 1, 8);
+            memcpy(&sig2, indices + count - 2, 8);
+            if (!s_vsh_ib_count)
+                memset(s_vsh_ib_hash, -1, sizeof s_vsh_ib_hash);
+            hslot = vsh_ib_hash_key(count, sig0, sig1, sig2);
+            for (unsigned p = 0; p < 8; p++) {
+                int16_t idx = s_vsh_ib_hash[(hslot + p) & (VSH_IB_HASH_SIZE - 1)];
+                if (idx < 0)
+                    break;
+                const VshIbCacheEntry *ce = &s_vsh_ib_cache[idx];
+                if (ce->count == count && ce->sig0 == sig0 && ce->sig1 == sig1 && ce->sig2 == sig2) {
+                    if (out_start)
+                        *out_start = ce->start;
+                    return 1;
+                }
+            }
+        }
         D3D11_MAP map_type;
         UINT start;
         if (world.vsh_ib_pos > 0 && world.vsh_ib_pos + count <= world.vsh_ib_cap) {
@@ -2633,6 +2801,7 @@ static int upload_vsh_indices(UINT count, const uint32_t *indices, UINT *out_sta
         } else {
             map_type = D3D11_MAP_WRITE_DISCARD;
             world.vsh_ib_pos = 0;
+            vsh_ib_cache_reset();
             start = 0;
         }
         D3D11_MAPPED_SUBRESOURCE map;
@@ -2642,6 +2811,27 @@ static int upload_vsh_indices(UINT count, const uint32_t *indices, UINT *out_sta
         memcpy((uint32_t *)map.pData + start, indices, (size_t)count * sizeof(uint32_t));
         ID3D11DeviceContext_Unmap(world.context, (ID3D11Resource *)world.vsh_ib, 0);
         world.vsh_ib_pos = start + count;
+        if (can_cache_ib) {
+            if (s_vsh_ib_count == VSH_IB_CACHE_SIZE && s_vsh_ib_next == 0)
+                vsh_ib_cache_reset();
+            unsigned slot = s_vsh_ib_next;
+            VshIbCacheEntry *ce = &s_vsh_ib_cache[slot];
+            ce->count = count;
+            ce->sig0 = sig0;
+            ce->sig1 = sig1;
+            ce->sig2 = sig2;
+            ce->start = start;
+            for (unsigned p = 0; p < 8; p++) {
+                uint32_t hs = (hslot + p) & (VSH_IB_HASH_SIZE - 1);
+                if (s_vsh_ib_hash[hs] < 0) {
+                    s_vsh_ib_hash[hs] = (int16_t)slot;
+                    break;
+                }
+            }
+            s_vsh_ib_next = (s_vsh_ib_next + 1) % VSH_IB_CACHE_SIZE;
+            if (s_vsh_ib_count < VSH_IB_CACHE_SIZE)
+                s_vsh_ib_count++;
+        }
         if (out_start)
             *out_start = start;
     }
@@ -2678,6 +2868,9 @@ static int draw_world_program(const Nv2aWorldDrawProgram *draw)
     if (world.failed || !draw->index_count ||
         (s->blend_enable && ((constant_color && constant_alpha) || s->blend_dst == 0x308)))
         return 0;
+    if (draw->visibility && occlusion_conservative() &&
+        !(s->color_mask & 0x01010101u) && !s->depth_write && !s->stencil_enable)
+        return 1;
     if (!world.device && !init_world())
         return 0;
 
@@ -2900,8 +3093,65 @@ static int draw_world_program(const Nv2aWorldDrawProgram *draw)
             goto release_bindings;
         world.last_const_rev = draw->const_revision;
     }
-    if (!update_vsh_buffer(&world.vsh_words, (draw->vertex_bytes + 3) / 4, 4, draw->vertex_words, &words_base))
-        goto release_bindings;
+    {
+        int span_hit = 0;
+        uint64_t sig0 = 0, sig1 = 0, sig2 = 0, sig3 = 0, sig4 = 0;
+        uint32_t span_hslot = 0;
+        int can_cache_span = (draw->vertex_words && draw->vertex_bytes >= 256);
+        if (can_cache_span) {
+            const uint8_t *vp = (const uint8_t *)draw->vertex_words;
+            uint32_t vb = draw->vertex_bytes;
+            memcpy(&sig0, vp, 8);
+            memcpy(&sig1, vp + (vb >> 2), 8);
+            memcpy(&sig2, vp + (vb >> 1), 8);
+            memcpy(&sig3, vp + ((vb * 3) >> 2), 8);
+            memcpy(&sig4, vp + vb - 8, 8);
+            if (!s_vsh_span_count)
+                memset(s_vsh_span_hash, -1, sizeof s_vsh_span_hash);
+            span_hslot = vsh_span_hash_key(draw->vertex_words, vb, sig0);
+            for (unsigned p = 0; p < 8; p++) {
+                int16_t idx = s_vsh_span_hash[(span_hslot + p) & (VSH_SPAN_HASH_SIZE - 1)];
+                if (idx < 0)
+                    break;
+                const VshSpanCacheEntry *ce = &s_vsh_span_cache[idx];
+                if (ce->ptr == draw->vertex_words && ce->bytes == vb &&
+                    ce->sig0 == sig0 && ce->sig1 == sig1 && ce->sig2 == sig2 &&
+                    ce->sig3 == sig3 && ce->sig4 == sig4) {
+                    words_base = ce->base;
+                    span_hit = 1;
+                    break;
+                }
+            }
+        }
+        if (!span_hit) {
+            if (!update_vsh_buffer(&world.vsh_words, (draw->vertex_bytes + 3) / 4, 4, draw->vertex_words, &words_base))
+                goto release_bindings;
+            if (can_cache_span) {
+                if (s_vsh_span_count == VSH_SPAN_CACHE_SIZE && s_vsh_span_next == 0)
+                    vsh_span_cache_reset();
+                unsigned slot = s_vsh_span_next;
+                VshSpanCacheEntry *ce = &s_vsh_span_cache[slot];
+                ce->ptr = draw->vertex_words;
+                ce->bytes = draw->vertex_bytes;
+                ce->sig0 = sig0;
+                ce->sig1 = sig1;
+                ce->sig2 = sig2;
+                ce->sig3 = sig3;
+                ce->sig4 = sig4;
+                ce->base = words_base;
+                for (unsigned p = 0; p < 8; p++) {
+                    uint32_t hs = (span_hslot + p) & (VSH_SPAN_HASH_SIZE - 1);
+                    if (s_vsh_span_hash[hs] < 0) {
+                        s_vsh_span_hash[hs] = (int16_t)slot;
+                        break;
+                    }
+                }
+                s_vsh_span_next = (s_vsh_span_next + 1) % VSH_SPAN_CACHE_SIZE;
+                if (s_vsh_span_count < VSH_SPAN_CACHE_SIZE)
+                    s_vsh_span_count++;
+            }
+        }
+    }
     if (!update_vsh_buffer(&world.vsh_attrs, 16, 16, draw->attributes, &attrs_base))
         goto release_bindings;
     if (!update_vsh_buffer(&world.vsh_defaults, 16, 16, draw->attribute_defaults, &defaults_base))
@@ -3343,6 +3593,22 @@ static int init_swapchain(HWND hwnd)
     IDXGIDevice_Release(dxgi_dev);
     if (FAILED(hr))
         return 0;
+    {
+        static int logged_adapter = 0;
+        if (!logged_adapter) {
+            DXGI_ADAPTER_DESC adesc;
+            if (SUCCEEDED(IDXGIAdapter_GetDesc(dxgi_adapt, &adesc))) {
+                WideCharToMultiByte(CP_UTF8, 0, adesc.Description, -1,
+                                    s_adapter_name, (int)sizeof(s_adapter_name), NULL, NULL);
+                s_adapter_name[sizeof(s_adapter_name) - 1] = '\0';
+                fprintf(stderr, "[D3D11-WORLD] Adapter: %ls (VRAM: %llu MB, NoOverwriteSRV: %d)\n",
+                        adesc.Description,
+                        (unsigned long long)(adesc.DedicatedVideoMemory / (1024ULL * 1024ULL)),
+                        world.can_no_overwrite_srv);
+            }
+            logged_adapter = 1;
+        }
+    }
     hr = IDXGIAdapter_GetParent(dxgi_adapt, &IID_IDXGIFactory2, (void **)&dxgi_fac);
     IDXGIAdapter_Release(dxgi_adapt);
     if (FAILED(hr))
@@ -3577,14 +3843,25 @@ static int present_world(const void *target, uint32_t pitch)
 
     {
         static int64_t s_fps_t0 = 0;
+        static int64_t s_prev_present_tick = 0;
         static uint32_t s_fps_frames = 0;
         static int s_was_showing_fps = 0;
         const char *fps_env = getenv("RECOMP_SHOW_FPS");
         int show_fps = (fps_env && *fps_env && fps_env[0] != '0') ? 1 : 0;
 
-        if (!s_fps_t0) s_fps_t0 = world_ticks();
-        s_fps_frames++;
         int64_t now = world_ticks();
+        if (s_prev_present_tick > 0 && world.frequency) {
+            float dt_ms = (float)world_ms(now - s_prev_present_tick);
+            if (dt_ms < 0.1f) dt_ms = 0.1f;
+            if (dt_ms > 200.0f) dt_ms = 200.0f;
+            s_frame_hist_ms[s_frame_hist_pos & 63u] = dt_ms;
+            s_frame_hist_pos++;
+            if (s_frame_hist_count < 64u)
+                s_frame_hist_count++;
+        }
+        s_prev_present_tick = now;
+        if (!s_fps_t0) s_fps_t0 = now;
+        s_fps_frames++;
         double elapsed_sec = world.frequency ? ((double)(now - s_fps_t0) / (double)world.frequency) : 0.0;
         if (elapsed_sec >= 0.5) {
             s_live_fps = (double)s_fps_frames / elapsed_sec;
@@ -3665,6 +3942,8 @@ static int present_world(const void *target, uint32_t pitch)
     }
     s_last_draws_in_frame = world.draws_in_frame;
     world.draws_in_frame = 0;
+    vsh_span_cache_reset();
+    vsh_ib_cache_reset();
     for (int i = 0; i < COLOR_SLOTS; i++)
         world.color[i].rgb_draws = 0;
     if (gt)
