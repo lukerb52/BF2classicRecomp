@@ -1,6 +1,6 @@
 #define CINTERFACE
 #define COBJMACROS
-#include <d3d11_1.h>
+#include <d3d11.h>
 #include <dxgi1_5.h>
 #include <mmsystem.h>
 #include <stdio.h>
@@ -114,6 +114,7 @@ typedef struct {
     UINT last_base;
     UINT shadow_size;
     UINT last_bytes;
+    uint64_t discard_gen;
     uint8_t *shadow;
 } VshBuffer;
 
@@ -123,11 +124,6 @@ _Static_assert(sizeof(DrawInfo) == 112, "HLSL draw constants");
 static struct {
     ID3D11Device *device;
     ID3D11DeviceContext *context;
-    ID3D11DeviceContext1 *context1;
-    int can_cb_offset;
-    ID3D11Buffer *cb_ring;
-    UINT cb_ring_pos, cb_ring_cap; /* in 16-byte shader constants */
-    int cb_prog_bound;
     ID3D11VertexShader *vs;
     ID3D11VertexShader *vsh_gather;
     ID3D11PixelShader *ps;
@@ -259,7 +255,7 @@ static uint32_t world_res_scale(void)
         s_scale = v;
         if (v > 1) {
             uint32_t lw = WIDTH * (unsigned)v;
-            uint32_t lh = (v == 3 && world_aspect_is_16_9()) ? 1080u : HEIGHT * (unsigned)v;
+            uint32_t lh = world_aspect_is_16_9() ? (lw * 9u) / 16u : HEIGHT * (unsigned)v;
             fprintf(stderr, "[D3D11-WORLD] Native HD internal resolution scale: %dx (%ux%u)\n",
                     v, lw, lh);
         }
@@ -316,8 +312,8 @@ static void surface_dims(uint32_t width, uint32_t height, uint32_t *out_w, uint3
     uint32_t s = surface_scale(width, height);
     uint32_t w = width * s;
     uint32_t h = height * s;
-    if (s == 3 && width == WIDTH && height == HEIGHT && world_aspect_is_16_9())
-        h = 1080u;
+    if (s >= 2 && width == WIDTH && height == HEIGHT && world_aspect_is_16_9())
+        h = (w * 9u) / 16u;
     if (out_w) *out_w = w;
     if (out_h) *out_h = h;
 }
@@ -452,49 +448,6 @@ static void update_cbuffer(ID3D11Buffer *buf, const void *data, size_t size)
     }
 }
 
-static int cb_ring_upload(const void *data, UINT bytes, UINT *out_first, UINT *out_num)
-{
-    if (!world.context1 || !world.cb_ring || !world.can_cb_offset)
-        return 0;
-    UINT slot_bytes = (bytes + 255u) & ~255u;
-    UINT slot_consts = slot_bytes / 16u;
-    D3D11_MAP map_type;
-    UINT first;
-    if (world.cb_ring_pos > 0 && world.cb_ring_pos + slot_consts <= world.cb_ring_cap) {
-        map_type = D3D11_MAP_WRITE_NO_OVERWRITE;
-        first = world.cb_ring_pos;
-    } else {
-        map_type = D3D11_MAP_WRITE_DISCARD;
-        first = 0;
-        world.cb_ring_pos = 0;
-    }
-    D3D11_MAPPED_SUBRESOURCE map;
-    if (FAILED(ID3D11DeviceContext_Map(world.context, (ID3D11Resource *)world.cb_ring,
-                                       0, map_type, 0, &map)))
-        return 0;
-    memcpy((uint8_t *)map.pData + (size_t)first * 16u, data, bytes);
-    ID3D11DeviceContext_Unmap(world.context, (ID3D11Resource *)world.cb_ring, 0);
-    world.cb_ring_pos = first + slot_consts;
-    *out_first = first;
-    *out_num = slot_consts;
-    return 1;
-}
-
-static uint32_t s_last_ps_c0_first = 0, s_last_ps_c0_num = 16;
-static uint32_t s_last_ps_c1_first = 0, s_last_ps_c1_num = 16;
-static uint32_t s_last_vs_p0_first = 0, s_last_vs_p0_num = 16;
-static uint32_t s_last_vs_p1_first = 0, s_last_vs_p1_num = 16;
-static uint32_t s_last_vs_p2_first = 0, s_last_vs_p2_num = 16;
-
-static void draw_world_restore_cbs(void)
-{
-    if (world.cb_prog_bound) {
-        ID3D11DeviceContext_PSSetConstantBuffers(world.context, 0, 2, world.constants);
-        ID3D11DeviceContext_VSSetConstantBuffers(world.context, 1, 1, &world.constants[1]);
-        world.cb_prog_bound = 0;
-    }
-}
-
 static int init_world(void)
 {
     static const D3D11_INPUT_ELEMENT_DESC format[] = {
@@ -555,25 +508,9 @@ static int init_world(void)
         if (SUCCEEDED(ID3D11Device_CheckFeatureSupport(world.device, D3D11_FEATURE_D3D11_OPTIONS,
                                                        &opts, sizeof opts))) {
             world.can_no_overwrite_srv = opts.MapNoOverwriteOnDynamicBufferSRV ? 1 : 0;
-            world.can_cb_offset = opts.ConstantBufferOffsetting ? 1 : 0;
         }
     }
     timeBeginPeriod(1);
-    if (world.can_cb_offset &&
-        SUCCEEDED(ID3D11DeviceContext_QueryInterface(world.context, &IID_ID3D11DeviceContext1,
-                                                     (void **)&world.context1))) {
-        D3D11_BUFFER_DESC cbd = {0};
-        cbd.ByteWidth = 4u * 1024u * 1024u; /* 4 MB constant buffer ring (262,144 x 16B) */
-        cbd.Usage = D3D11_USAGE_DYNAMIC;
-        cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-        cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-        if (SUCCEEDED(ID3D11Device_CreateBuffer(world.device, &cbd, NULL, &world.cb_ring))) {
-            world.cb_ring_cap = cbd.ByteWidth / 16u;
-            world.cb_ring_pos = 0;
-        } else {
-            world.can_cb_offset = 0;
-        }
-    }
     buffer.ByteWidth = MAX_VERTICES * sizeof(Nv2aWorldVertex);
     buffer.Usage = D3D11_USAGE_DYNAMIC;
     buffer.BindFlags = D3D11_BIND_VERTEX_BUFFER;
@@ -2500,7 +2437,6 @@ static int draw_world(const Nv2aWorldDraw *draw)
         world.bound_vs = world.vs;
         world.bound_layout = world.layout;
     }
-    draw_world_restore_cbs();
 
     if (draw->visibility && !occlusion_conservative() && uav_visibility && world.ps_uav) {
         world.visibility_draws++;
@@ -2823,6 +2759,7 @@ static int update_vsh_buffer(VshBuffer *vb, UINT count, UINT stride, const void 
         vb->write_pos = 0;
         vb->last_base = 0;
         vb->last_bytes = 0;
+        vb->discard_gen++;
     }
     if (data && count > 0) {
         UINT bytes = count * stride;
@@ -2830,10 +2767,16 @@ static int update_vsh_buffer(VshBuffer *vb, UINT count, UINT stride, const void 
             typedef struct { uint8_t data[256]; UINT base; } SmallCacheEntry;
             static SmallCacheEntry s_attr_cache[32], s_def_cache[32];
             static unsigned s_attr_n = 0, s_attr_next = 0, s_def_n = 0, s_def_next = 0;
+            static uint64_t s_attr_gen = 0, s_def_gen = 0;
             SmallCacheEntry *sc = (vb == &world.vsh_attrs) ? s_attr_cache : s_def_cache;
             unsigned *sn = (vb == &world.vsh_attrs) ? &s_attr_n : &s_def_n;
             unsigned *snext = (vb == &world.vsh_attrs) ? &s_attr_next : &s_def_next;
-            if (vb->write_pos == 0) { *sn = 0; *snext = 0; }
+            uint64_t *sgen = (vb == &world.vsh_attrs) ? &s_attr_gen : &s_def_gen;
+            if (*sgen != vb->discard_gen || vb->write_pos == 0) {
+                *sn = 0;
+                *snext = 0;
+                *sgen = vb->discard_gen;
+            }
             for (unsigned ci = 0; ci < *sn; ci++) {
                 if (memcmp(sc[ci].data, data, 256u) == 0) {
                     if (out_base) *out_base = sc[ci].base;
@@ -2876,6 +2819,7 @@ static int update_vsh_buffer(VshBuffer *vb, UINT count, UINT stride, const void 
                 vsh_span_cache_reset();
             vb->write_pos = 0;
             vb->last_bytes = 0;
+            vb->discard_gen++;
             base = 0;
         }
         D3D11_MAPPED_SUBRESOURCE map;
@@ -3160,23 +3104,11 @@ static int draw_world_program(const Nv2aWorldDrawProgram *draw)
         info.half_dim[0] = (color->width ? color->width : WIDTH) * 0.5f;
         info.half_dim[1] = (color->height ? color->height : HEIGHT) * 0.5f;
         if (!world.have_constants || memcmp(&world.last_combiner, &combiner, sizeof combiner)) {
-            if (cb_ring_upload(&combiner, sizeof combiner, &s_last_ps_c0_first, &s_last_ps_c0_num)) {
-                ID3D11DeviceContext1_PSSetConstantBuffers1(world.context1, 0, 1, &world.cb_ring,
-                                                           &s_last_ps_c0_first, &s_last_ps_c0_num);
-                world.cb_prog_bound = 1;
-            } else {
-                update_cbuffer(world.constants[0], &combiner, sizeof combiner);
-            }
+            update_cbuffer(world.constants[0], &combiner, sizeof combiner);
             world.last_combiner = combiner;
         }
         if (!world.have_constants || memcmp(&world.last_draw, &info, sizeof info)) {
-            if (cb_ring_upload(&info, sizeof info, &s_last_ps_c1_first, &s_last_ps_c1_num)) {
-                ID3D11DeviceContext1_PSSetConstantBuffers1(world.context1, 1, 1, &world.cb_ring,
-                                                           &s_last_ps_c1_first, &s_last_ps_c1_num);
-                world.cb_prog_bound = 1;
-            } else {
-                update_cbuffer(world.constants[1], &info, sizeof info);
-            }
+            update_cbuffer(world.constants[1], &info, sizeof info);
             world.last_draw = info;
         }
         world.have_constants = 1;
@@ -3196,13 +3128,7 @@ static int draw_world_program(const Nv2aWorldDrawProgram *draw)
         if (uav_used || !world.have_constants ||
             world.last_draw.half_dim[0] != info.half_dim[0] ||
             world.last_draw.half_dim[1] != info.half_dim[1]) {
-            if (cb_ring_upload(&info, sizeof info, &s_last_ps_c1_first, &s_last_ps_c1_num)) {
-                ID3D11DeviceContext1_PSSetConstantBuffers1(world.context1, 1, 1, &world.cb_ring,
-                                                           &s_last_ps_c1_first, &s_last_ps_c1_num);
-                world.cb_prog_bound = 1;
-            } else {
-                update_cbuffer(world.constants[1], &info, sizeof info);
-            }
+            update_cbuffer(world.constants[1], &info, sizeof info);
             world.last_draw = info;
             world.have_constants = 1;
         }
@@ -3363,13 +3289,7 @@ static int draw_world_program(const Nv2aWorldDrawProgram *draw)
     } last_p0;
     static int have_last_p0 = 0;
     if (!have_last_p0 || memcmp(&last_p0, &p0, sizeof p0)) {
-        if (cb_ring_upload(&p0, sizeof p0, &s_last_vs_p0_first, &s_last_vs_p0_num)) {
-            ID3D11DeviceContext1_VSSetConstantBuffers1(world.context1, 0, 1, &world.cb_ring,
-                                                       &s_last_vs_p0_first, &s_last_vs_p0_num);
-            world.cb_prog_bound = 1;
-        } else {
-            update_cbuffer(world.vsh_constants[0], &p0, sizeof p0);
-        }
+        update_cbuffer(world.vsh_constants[0], &p0, sizeof p0);
         memcpy(&last_p0, &p0, sizeof p0);
         have_last_p0 = 1;
     }
@@ -3382,13 +3302,7 @@ static int draw_world_program(const Nv2aWorldDrawProgram *draw)
     } last_p1;
     static int have_last_p1 = 0;
     if (!have_last_p1 || memcmp(&last_p1, &p1, sizeof p1)) {
-        if (cb_ring_upload(&p1, sizeof p1, &s_last_vs_p1_first, &s_last_vs_p1_num)) {
-            ID3D11DeviceContext1_VSSetConstantBuffers1(world.context1, 1, 1, &world.cb_ring,
-                                                       &s_last_vs_p1_first, &s_last_vs_p1_num);
-            world.cb_prog_bound = 1;
-        } else {
-            update_cbuffer(world.vsh_constants[1], &p1, sizeof p1);
-        }
+        update_cbuffer(world.vsh_constants[1], &p1, sizeof p1);
         memcpy(&last_p1, &p1, sizeof p1);
         have_last_p1 = 1;
     }
@@ -3401,13 +3315,7 @@ static int draw_world_program(const Nv2aWorldDrawProgram *draw)
     } last_p2;
     static int have_last_p2 = 0;
     if (!have_last_p2 || memcmp(&last_p2, &p2, sizeof p2)) {
-        if (cb_ring_upload(&p2, sizeof p2, &s_last_vs_p2_first, &s_last_vs_p2_num)) {
-            ID3D11DeviceContext1_VSSetConstantBuffers1(world.context1, 2, 1, &world.cb_ring,
-                                                       &s_last_vs_p2_first, &s_last_vs_p2_num);
-            world.cb_prog_bound = 1;
-        } else {
-            update_cbuffer(world.vsh_constants[2], &p2, sizeof p2);
-        }
+        update_cbuffer(world.vsh_constants[2], &p2, sizeof p2);
         memcpy(&last_p2, &p2, sizeof p2);
         have_last_p2 = 1;
     }
@@ -3426,21 +3334,7 @@ static int draw_world_program(const Nv2aWorldDrawProgram *draw)
         ID3D11DeviceContext_IASetInputLayout(world.context, NULL);
         ID3D11DeviceContext_IASetVertexBuffers(world.context, 0, 0, NULL, NULL, NULL);
         ID3D11DeviceContext_IASetPrimitiveTopology(world.context, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        if (world.context1 && world.cb_ring && world.can_cb_offset) {
-            ID3D11DeviceContext1_VSSetConstantBuffers1(world.context1, 0, 1, &world.cb_ring,
-                                                       &s_last_vs_p0_first, &s_last_vs_p0_num);
-            ID3D11DeviceContext1_VSSetConstantBuffers1(world.context1, 1, 1, &world.cb_ring,
-                                                       &s_last_vs_p1_first, &s_last_vs_p1_num);
-            ID3D11DeviceContext1_VSSetConstantBuffers1(world.context1, 2, 1, &world.cb_ring,
-                                                       &s_last_vs_p2_first, &s_last_vs_p2_num);
-            ID3D11DeviceContext1_PSSetConstantBuffers1(world.context1, 0, 1, &world.cb_ring,
-                                                       &s_last_ps_c0_first, &s_last_ps_c0_num);
-            ID3D11DeviceContext1_PSSetConstantBuffers1(world.context1, 1, 1, &world.cb_ring,
-                                                       &s_last_ps_c1_first, &s_last_ps_c1_num);
-            world.cb_prog_bound = 1;
-        } else {
-            ID3D11DeviceContext_VSSetConstantBuffers(world.context, 0, 3, world.vsh_constants);
-        }
+        ID3D11DeviceContext_VSSetConstantBuffers(world.context, 0, 3, world.vsh_constants);
         ID3D11DeviceContext_VSSetShaderResources(world.context, 0, 7, vsh_views);
         memcpy(last_vsh_views, vsh_views, sizeof vsh_views);
         world.bound_layout = NULL;
@@ -4081,9 +3975,17 @@ static int present_world(const void *target, uint32_t pitch)
                 uint32_t rs = world_res_scale();
                 uint32_t tw, th;
                 surface_dims(WIDTH, HEIGHT, &tw, &th);
-                if (tw == 1920u && th == 1080u) {
+                if (tw == 1280u && th == 720u) {
+                    _snprintf_s(title, sizeof title, _TRUNCATE,
+                                "Star Wars: Battlefront II - Native PC Recomp [%.1f FPS | 720p HD]",
+                                s_live_fps);
+                } else if (tw == 1920u && th == 1080u) {
                     _snprintf_s(title, sizeof title, _TRUNCATE,
                                 "Star Wars: Battlefront II - Native PC Recomp [%.1f FPS | 1080p FHD]",
+                                s_live_fps);
+                } else if (tw == 2560u && th == 1440u) {
+                    _snprintf_s(title, sizeof title, _TRUNCATE,
+                                "Star Wars: Battlefront II - Native PC Recomp [%.1f FPS | 1440p QHD]",
                                 s_live_fps);
                 } else {
                     _snprintf_s(title, sizeof title, _TRUNCATE,
@@ -4113,19 +4015,21 @@ static int present_world(const void *target, uint32_t pitch)
             int64_t cur_tick = world_ticks();
             if (s_last_frame_tick > 0) {
                 int64_t target_tick = s_last_frame_tick + target_interval;
-                while (cur_tick < target_tick) {
-                    int64_t remaining_ticks = target_tick - cur_tick;
-                    int64_t remaining_ms = (remaining_ticks * 1000) / world.frequency;
-                    if (remaining_ms >= 4) {
-                        Sleep((DWORD)(remaining_ms - 2));
-                    } else {
-                        YieldProcessor();
-                    }
-                    cur_tick = world_ticks();
-                }
-                s_last_frame_tick = target_tick;
-                if (cur_tick - s_last_frame_tick > target_interval * 2)
+                if (cur_tick >= target_tick) {
                     s_last_frame_tick = cur_tick;
+                } else {
+                    while (cur_tick < target_tick) {
+                        int64_t remaining_ticks = target_tick - cur_tick;
+                        int64_t remaining_ms = (remaining_ticks * 1000) / world.frequency;
+                        if (remaining_ms >= 2) {
+                            Sleep(1);
+                        } else {
+                            SwitchToThread();
+                        }
+                        cur_tick = world_ticks();
+                    }
+                    s_last_frame_tick = target_tick;
+                }
             } else {
                 s_last_frame_tick = cur_tick;
             }
@@ -4161,6 +4065,8 @@ static int present_world(const void *target, uint32_t pitch)
     }
     s_last_draws_in_frame = world.draws_in_frame;
     world.draws_in_frame = 0;
+    vsh_span_cache_reset();
+    vsh_ib_cache_reset();
     for (int i = 0; i < COLOR_SLOTS; i++)
         world.color[i].rgb_draws = 0;
     if (gt)

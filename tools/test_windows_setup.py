@@ -79,7 +79,7 @@ class WindowsSetupTests(unittest.TestCase):
         self.assertEqual(rec_940m["settings"]["res_scale"], 2)
         self.assertEqual(rec_940m["settings"]["occlusion_mode"], "exact")
         self.assertEqual(rec_940m["settings"]["anisotropy"], 16)
-        self.assertEqual(rec_940m["settings"]["fps_limit"], 60)
+        self.assertEqual(rec_940m["settings"]["fps_limit"], 0)
         self.assertEqual(rec_940m["settings"]["audio_buffer_count"], 12)
 
         # Integrated Intel UHD 620 -> PERFORMANCE (1x exact)

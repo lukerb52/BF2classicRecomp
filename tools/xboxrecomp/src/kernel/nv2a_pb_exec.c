@@ -5560,7 +5560,7 @@ int nv2a_pb_exec_const_block(const uint32_t *words, uint32_t count)
 
 int nv2a_pb_exec_inline_block(const uint32_t *words, uint32_t count)
 {
-    if (!s_exec_inited || !count || s_gpu.inline_count + count > NV_MAX_INLINE)
+    if (!s_exec_inited || !s_gpu.prim || !count || s_gpu.inline_count + count > NV_MAX_INLINE)
         return 0;
     memcpy(&s_gpu.inline_buf[s_gpu.inline_count], words, (size_t)count * sizeof(uint32_t));
     s_gpu.inline_count += count;
