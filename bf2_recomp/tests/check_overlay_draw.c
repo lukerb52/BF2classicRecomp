@@ -53,6 +53,33 @@ int main(void)
     assert(non_zero > 500);
     printf("  [PASS] overlay_font_build_atlas\n");
 
+    /* 6. OVERLAY_RGBA byte packing and new Holo-HUD primitives */
+    uint32_t cyan = OVERLAY_RGBA(0x38, 0xBD, 0xF8, 0xFF);
+    assert(cyan == 0xFFF8BD38u);
+    assert(overlay_measure_text(1.0f, "AB\nABCD") == 4.0f * 8.0f);
+
+    overlay_batch_clear(&batch);
+    overlay_draw_rect_grad_v(&batch, 0, 0, 100, 50, OVERLAY_RGBA(10, 20, 30, 255), OVERLAY_RGBA(40, 50, 60, 255));
+    assert(batch.count == 6);
+    assert(batch.vertices[0].color == OVERLAY_RGBA(10, 20, 30, 255));
+    assert(batch.vertices[2].color == OVERLAY_RGBA(40, 50, 60, 255));
+
+    overlay_batch_clear(&batch);
+    overlay_draw_corner_brackets(&batch, 0, 0, 100, 100, 12, 2, cyan);
+    assert(batch.count == 8 * 6);
+
+    overlay_batch_clear(&batch);
+    overlay_draw_toggle_pill(&batch, 0, 0, 46, 19, true, cyan, 0xFF000000u, 0xFFFFFFFFu);
+    assert(batch.count >= 6 * 6);
+
+    overlay_batch_clear(&batch);
+    float samples[4] = { 10.0f, 16.5f, 22.0f, 35.0f };
+    overlay_draw_sparkline(&batch, 0, 0, 120, 40, samples, 4, 0.0f, 50.0f, 16.67f,
+                           OVERLAY_RGBA(16, 185, 129, 255), OVERLAY_RGBA(245, 158, 11, 255),
+                           OVERLAY_RGBA(239, 68, 68, 255), cyan);
+    assert(batch.count > 4 * 6);
+    printf("  [PASS] Holo-HUD primitives (grad, brackets, pill, sparkline, measure)\n");
+
     overlay_batch_free(&batch);
     assert(batch.vertices == NULL);
     assert(batch.count == 0);

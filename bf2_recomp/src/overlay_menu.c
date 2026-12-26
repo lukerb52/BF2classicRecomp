@@ -18,9 +18,57 @@ extern void xbox_FramebufferWindowUnlockOverlay(void);
 #endif
 
 extern void xbox_InputKeysClear(void);
+#ifdef _WIN32
+extern int xbox_FramebufferWindowGetMode(void);
+#endif
 extern void gpu_world_get_telemetry(double *out_fps, double *out_frame_ms,
                                     uint32_t *out_res_scale, uint32_t *out_draws_in_frame,
                                     uint64_t *out_total_draws);
+extern void gpu_world_get_frame_history(float *out_ms, int max_count, int *out_count);
+extern void gpu_world_get_adapter_name(char *out, size_t cap);
+
+/* Star Wars Tactical Holo-HUD Palette (true RGBA8 little-endian) */
+#define COL_BACKDROP      OVERLAY_RGBA(4, 7, 14, 175)
+#define COL_PANEL_TOP     OVERLAY_RGBA(12, 20, 36, 245)
+#define COL_PANEL_BOT     OVERLAY_RGBA(7, 11, 19, 248)
+#define COL_HEADER_L      OVERLAY_RGBA(15, 32, 58, 255)
+#define COL_HEADER_R      OVERLAY_RGBA(10, 18, 34, 255)
+#define COL_CARD_BG       OVERLAY_RGBA(14, 22, 38, 232)
+#define COL_CARD_HDR      OVERLAY_RGBA(19, 31, 52, 255)
+#define COL_ROW_ALT       OVERLAY_RGBA(17, 26, 46, 130)
+#define COL_ROW_SEL_L     OVERLAY_RGBA(14, 116, 144, 110)
+#define COL_ROW_SEL_R     OVERLAY_RGBA(56, 189, 248, 35)
+#define COL_ROW_HOVER     OVERLAY_RGBA(30, 41, 59, 145)
+#define COL_CTRL_BG       OVERLAY_RGBA(15, 23, 42, 240)
+#define COL_CTRL_CAP      OVERLAY_RGBA(30, 41, 59, 255)
+#define COL_CTRL_CAP_HOV  OVERLAY_RGBA(56, 189, 248, 200)
+#define COL_CYAN          OVERLAY_RGBA(56, 189, 248, 255)
+#define COL_CYAN_BRIGHT   OVERLAY_RGBA(125, 211, 252, 255)
+#define COL_CYAN_DARK     OVERLAY_RGBA(2, 132, 199, 255)
+#define COL_CYAN_DIM      OVERLAY_RGBA(14, 116, 144, 190)
+#define COL_EMERALD       OVERLAY_RGBA(16, 185, 129, 255)
+#define COL_EMERALD_BG    OVERLAY_RGBA(6, 78, 59, 180)
+#define COL_AMBER         OVERLAY_RGBA(245, 158, 11, 255)
+#define COL_CRIMSON       OVERLAY_RGBA(239, 68, 68, 255)
+#define COL_TEXT_HI       OVERLAY_RGBA(241, 245, 249, 255)
+#define COL_TEXT_MID      OVERLAY_RGBA(203, 213, 225, 255)
+#define COL_TEXT_DIM      OVERLAY_RGBA(148, 163, 184, 255)
+#define COL_TEXT_DARK     OVERLAY_RGBA(7, 11, 19, 255)
+#define COL_BORDER        OVERLAY_RGBA(51, 65, 85, 220)
+#define COL_BORDER_SOFT   OVERLAY_RGBA(30, 41, 59, 200)
+#define COL_SHADOW        OVERLAY_RGBA(0, 0, 0, 185)
+#define COL_TRACK         OVERLAY_RGBA(22, 33, 52, 255)
+#define COL_PILL_OFF      OVERLAY_RGBA(51, 65, 85, 255)
+
+/* Modal layout constants (centered on viewport; preserves click hit-boxes on 1280x720) */
+#define MODAL_W           740.0f
+#define MODAL_H           480.0f
+#define TAB_W             168.0f
+#define TAB_H             30.0f
+#define TAB_STEP          177.0f
+#define CTRL_X_OFF        360.0f
+#define CTRL_W_PAD        386.0f
+#define OVERLAY_MAX_QUADS 8192
 
 typedef enum {
     TAB_DISPLAY = 0,
@@ -31,45 +79,47 @@ typedef enum {
 } OverlayTab;
 
 static int s_dragging_tab = -1;
+static int s_boot_audio_bufs = -1;
 
 static struct {
 #ifdef _WIN32
-    ID3D11Device           *device;
-    ID3D11DeviceContext    *context;
-    ID3D11VertexShader     *vs;
-    ID3D11PixelShader      *ps;
-    ID3D11InputLayout      *layout;
-    ID3D11Buffer           *vb;
-    ID3D11Buffer           *cb_screen;
-    ID3D11Texture2D        *atlas_tex;
+    ID3D11Device             *device;
+    ID3D11DeviceContext      *context;
+    ID3D11VertexShader       *vs;
+    ID3D11PixelShader        *ps;
+    ID3D11InputLayout        *layout;
+    ID3D11Buffer             *vb;
+    ID3D11Buffer             *cb_screen;
+    ID3D11Texture2D          *atlas_tex;
     ID3D11ShaderResourceView *atlas_srv;
-    ID3D11SamplerState     *sampler;
-    ID3D11BlendState       *blend_state;
+    ID3D11SamplerState       *sampler;
+    ID3D11BlendState         *blend_state;
 #else
-    GLuint                  gl_program;
-    GLuint                  gl_vao;
-    GLuint                  gl_vbo;
-    GLuint                  gl_atlas;
-    GLint                   gl_screen_dim;
+    GLuint                    gl_program;
+    GLuint                    gl_vao;
+    GLuint                    gl_vbo;
+    GLuint                    gl_atlas;
+    GLint                     gl_screen_dim;
 #endif
 
-    bool                    is_open;
-    OverlayTab              active_tab;
-    int                     selected_row;
-    OverlayConfig           config;
+    bool                      is_open;
+    OverlayTab                active_tab;
+    int                       selected_row;
+    OverlayConfig             config;
 
-    int                     mouse_x;
-    int                     mouse_y;
-    bool                    mouse_down;
-    int                     dragging_slider; /* -1 for none */
+    int                       mouse_x;
+    int                       mouse_y;
+    bool                      mouse_down;
+    int                       dragging_slider; /* -1 for none */
 
-    char                    status_msg[64];
-    uint32_t                status_timer;
+    char                      status_msg[80];
+    uint32_t                  status_timer;
+    uint32_t                  status_col;
 
-    uint32_t                screen_w;
-    uint32_t                screen_h;
+    uint32_t                  screen_w;
+    uint32_t                  screen_h;
 
-    OverlayBatch            batch;
+    OverlayBatch              batch;
 } s_overlay = {0};
 
 #ifdef _WIN32
@@ -120,13 +170,32 @@ bool overlay_hud_visible(void)
     return !overlay_is_open() && s_overlay.config.show_fps != 0;
 }
 
+static const struct { int w, h; const char *label; } s_win_sizes[] = {
+    {  640,  480, "640x480 (4:3)" },
+    {  800,  450, "800x450" },
+    {  960,  540, "960x540 (qHD)" },
+    { 1024,  576, "1024x576" },
+    { 1280,  720, "1280x720 (HD)" },
+    { 1366,  768, "1366x768" },
+    { 1600,  900, "1600x900 (HD+)" },
+    { 1920, 1080, "1920x1080 (FHD)" },
+};
+#define NUM_WIN_SIZES ((int)(sizeof(s_win_sizes) / sizeof(s_win_sizes[0])))
+
 static void sync_config_from_env(OverlayConfig *cfg)
 {
     const char *e;
     if (!cfg) return;
+    if ((e = getenv("RECOMP_FULLSCREEN")) != NULL && *e) cfg->fullscreen = atoi(e);
+    if ((e = getenv("RECOMP_WINDOW_WIDTH")) != NULL && *e) cfg->window_width = atoi(e);
+    if ((e = getenv("RECOMP_WINDOW_HEIGHT")) != NULL && *e) cfg->window_height = atoi(e);
+    if ((e = getenv("RECOMP_OCCLUSION_MODE")) != NULL && *e)
+        cfg->occlusion_fast = (!strcmp(e, "conservative") || !strcmp(e, "1")) ? 1 : 0;
     if ((e = getenv("RECOMP_SHOW_FPS")) != NULL && *e) cfg->show_fps = (e[0] != '0');
     if ((e = getenv("RECOMP_AUDIO_VOLUME")) != NULL && *e) cfg->audio_volume = atoi(e);
     if ((e = getenv("RECOMP_AUDIO_MUTE")) != NULL && *e) cfg->audio_mute = (atoi(e) != 0);
+    if ((e = getenv("RECOMP_APU_HRTF")) != NULL && *e) cfg->audio_hrtf = (e[0] != '0');
+    if ((e = getenv("RECOMP_AUDIO_BUF_COUNT")) != NULL && *e) cfg->audio_buffer_count = atoi(e);
     if ((e = getenv("RECOMP_PLAYER_NAME")) != NULL && *e) {
         strncpy(cfg->player_name, e, sizeof(cfg->player_name) - 1);
         cfg->player_name[sizeof(cfg->player_name) - 1] = '\0';
@@ -137,6 +206,8 @@ static void sync_config_from_env(OverlayConfig *cfg)
     }
     if ((e = getenv("RECOMP_NET_PORT_BASE")) != NULL && *e) cfg->net_port_base = atoi(e);
     overlay_config_clamp(cfg);
+    if (s_boot_audio_bufs < 0)
+        s_boot_audio_bufs = cfg->audio_buffer_count;
 }
 
 void overlay_set_open(bool open)
@@ -151,9 +222,13 @@ void overlay_set_open(bool open)
             xbox_InputKeysClear();
             overlay_config_load(&s_overlay.config, "bf2_recomp.ini");
             sync_config_from_env(&s_overlay.config);
+#ifdef _WIN32
+            s_overlay.config.fullscreen = xbox_FramebufferWindowGetMode();
+#endif
             s_overlay.dragging_slider = -1;
             s_dragging_tab = -1;
             s_overlay.status_msg[0] = '\0';
+            s_overlay.status_timer = 0;
         } else {
             overlay_config_save(&s_overlay.config, "bf2_recomp.ini");
             overlay_config_apply_to_runtime(&s_overlay.config);
@@ -210,9 +285,9 @@ bool overlay_init(ID3D11Device *device, ID3D11DeviceContext *context)
 
     /* 2. Input Layout */
     D3D11_INPUT_ELEMENT_DESC layout_desc[] = {
-        { "POSITION", 0, DXGI_FORMAT_R32G32_FLOAT,       0, 0,  D3D11_INPUT_PER_VERTEX_DATA, 0 },
-        { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,       0, 8,  D3D11_INPUT_PER_VERTEX_DATA, 0 },
-        { "COLOR",    0, DXGI_FORMAT_R8G8B8A8_UNORM,     0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+        { "POSITION", 0, DXGI_FORMAT_R32G32_FLOAT,   0, 0,  D3D11_INPUT_PER_VERTEX_DATA, 0 },
+        { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,   0, 8,  D3D11_INPUT_PER_VERTEX_DATA, 0 },
+        { "COLOR",    0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0 },
     };
     ID3D11Device_CreateInputLayout(device, layout_desc, 3,
                                   ID3D10Blob_GetBufferPointer(vs_blob),
@@ -229,9 +304,9 @@ bool overlay_init(ID3D11Device *device, ID3D11DeviceContext *context)
     cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     ID3D11Device_CreateBuffer(device, &cbd, NULL, &s_overlay.cb_screen);
 
-    /* 4. Dynamic Vertex Buffer (1024 quads = 6144 vertices) */
+    /* 4. Dynamic Vertex Buffer (8192 quads = 49152 vertices) */
     D3D11_BUFFER_DESC vbd = {0};
-    vbd.ByteWidth = 1024 * 6 * sizeof(OverlayVertex);
+    vbd.ByteWidth = OVERLAY_MAX_QUADS * 6 * sizeof(OverlayVertex);
     vbd.Usage = D3D11_USAGE_DYNAMIC;
     vbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
     vbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -279,7 +354,7 @@ bool overlay_init(ID3D11Device *device, ID3D11DeviceContext *context)
     bld.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
     ID3D11Device_CreateBlendState(device, &bld, &s_overlay.blend_state);
 
-    overlay_batch_init(&s_overlay.batch, 512);
+    overlay_batch_init(&s_overlay.batch, 2048);
     return true;
 }
 
@@ -313,9 +388,9 @@ void overlay_prev_tab(void)
 static int tab_max_rows(OverlayTab tab)
 {
     switch (tab) {
-        case TAB_DISPLAY:   return 6;
+        case TAB_DISPLAY:   return 9;
         case TAB_CONTROLS:  return 7;
-        case TAB_TELEMETRY: return 2;
+        case TAB_TELEMETRY: return 4;
         case TAB_NETWORK:   return 1;
         default:            return 1;
     }
@@ -335,29 +410,46 @@ void overlay_adjust_value(int delta)
     if (s_overlay.active_tab == TAB_DISPLAY) {
         switch (s_overlay.selected_row) {
             case 0: c->res_scale = (c->res_scale + delta); break;
-            case 1: {
-                static const char *aspects[] = { "16:9", "4:3", "16:10", "21:9", "32:9" };
-                int idx = 0;
-                for (int i = 0; i < 5; i++) {
-                    if (!strcmp(c->aspect, aspects[i])) { idx = i; break; }
+            case 1: c->fullscreen = (c->fullscreen + delta + 3) % 3; break;
+            case 2: {
+                int idx = 4; /* default 1280x720 */
+                for (int i = 0; i < NUM_WIN_SIZES; i++) {
+                    if (c->window_width == s_win_sizes[i].w && c->window_height == s_win_sizes[i].h) {
+                        idx = i;
+                        break;
+                    }
                 }
-                idx = (idx + delta + 5) % 5;
-                strncpy(c->aspect, aspects[idx], sizeof(c->aspect) - 1);
+                idx = (idx + delta + NUM_WIN_SIZES) % NUM_WIN_SIZES;
+                c->window_width = s_win_sizes[idx].w;
+                c->window_height = s_win_sizes[idx].h;
+                c->fullscreen = 0;
                 break;
             }
-            case 2: c->vsync = !c->vsync; break;
             case 3: {
-                static const int limits[] = { 0, 60, 120, 144, 240 };
+                static const char *aspects[] = { "16:9", "4:3", "16:10", "21:9", "32:9", "stretch" };
                 int idx = 0;
-                for (int i = 0; i < 5; i++) {
+                for (int i = 0; i < 6; i++) {
+                    if (!strcmp(c->aspect, aspects[i])) { idx = i; break; }
+                }
+                idx = (idx + delta + 6) % 6;
+                strncpy(c->aspect, aspects[idx], sizeof(c->aspect) - 1);
+                c->aspect[sizeof(c->aspect) - 1] = '\0';
+                break;
+            }
+            case 4: c->vsync = !c->vsync; break;
+            case 5: {
+                static const int limits[] = { 0, 30, 60, 90, 120, 144, 240 };
+                int idx = 0;
+                for (int i = 0; i < 7; i++) {
                     if (c->fps_limit == limits[i]) { idx = i; break; }
                 }
-                idx = (idx + delta + 5) % 5;
+                idx = (idx + delta + 7) % 7;
                 c->fps_limit = limits[idx];
                 break;
             }
-            case 4: c->cas = !c->cas; break;
-            case 5: c->show_fps = !c->show_fps; break;
+            case 6: c->cas = !c->cas; break;
+            case 7: c->occlusion_fast = !c->occlusion_fast; break;
+            case 8: c->show_fps = !c->show_fps; break;
         }
     } else if (s_overlay.active_tab == TAB_CONTROLS) {
         switch (s_overlay.selected_row) {
@@ -373,6 +465,17 @@ void overlay_adjust_value(int delta)
         switch (s_overlay.selected_row) {
             case 0: c->audio_volume += delta * 5; break;
             case 1: c->audio_mute = !c->audio_mute; break;
+            case 2: c->audio_hrtf = !c->audio_hrtf; break;
+            case 3: {
+                static const int depths[] = { 4, 8, 12, 16 };
+                int idx = 1;
+                for (int i = 0; i < 4; i++) {
+                    if (c->audio_buffer_count <= depths[i]) { idx = i; break; }
+                }
+                idx = (idx + delta + 4) % 4;
+                c->audio_buffer_count = depths[idx];
+                break;
+            }
         }
     } else if (s_overlay.active_tab == TAB_NETWORK) {
         if (s_overlay.selected_row == 0) {
@@ -417,78 +520,78 @@ void overlay_on_mouse_click(int mouse_x, int mouse_y, bool down)
         return;
     }
 
-    /* Modal bounds dynamically centered on viewport */
     float sw = s_overlay.screen_w ? (float)s_overlay.screen_w : 1280.0f;
     float sh = s_overlay.screen_h ? (float)s_overlay.screen_h : 720.0f;
-    float mw = 680.0f;
-    float mh = 440.0f;
+    float mw = MODAL_W;
+    float mh = MODAL_H;
     float mx = (sw - mw) * 0.5f;
     float my = (sh - mh) * 0.5f;
 
     /* Close button [X] at top-right */
-    if (point_in_rect(mouse_x, mouse_y, mx + mw - 34.0f, my + 6.0f, 26.0f, 22.0f)) {
+    if (point_in_rect(mouse_x, mouse_y, mx + mw - 38.0f, my + 8.0f, 28.0f, 26.0f)) {
         overlay_set_open(false);
         return;
     }
 
-    /* Tab buttons (4 tabs at x = mx + 20 + t * 150) */
-    float tab_y = my + 38.0f;
-    float tab_w = 140.0f;
+    /* Tab buttons */
+    float tab_y = my + 50.0f;
     for (int t = 0; t < TAB_COUNT; t++) {
-        if (point_in_rect(mouse_x, mouse_y, mx + 20.0f + (float)t * 150.0f, tab_y, tab_w, 26.0f)) {
+        if (point_in_rect(mouse_x, mouse_y, mx + 20.0f + (float)t * TAB_STEP, tab_y, TAB_W, TAB_H)) {
             s_overlay.active_tab = (OverlayTab)t;
             s_overlay.selected_row = 0;
             return;
         }
     }
 
-    /* Footer buttons */
-    float btn_w = 200.0f;
-    float btn_h = 30.0f;
+    /* Footer buttons (aligned to preserve widget tests on 1280x720) */
+    float btn_y = my + mh - 60.0f;
+    float btn_h = 34.0f;
     float save_btn_x = mx + 20.0f;
-    float save_btn_y = my + mh - 44.0f;
-    if (point_in_rect(mouse_x, mouse_y, save_btn_x, save_btn_y, btn_w, btn_h)) {
+    if (point_in_rect(mouse_x, mouse_y, save_btn_x, btn_y, 210.0f, btn_h)) {
         if (overlay_config_save(&s_overlay.config, "bf2_recomp.ini")) {
-            strncpy(s_overlay.status_msg, "[+] SETTINGS SAVED TO bf2_recomp.ini", sizeof(s_overlay.status_msg) - 1);
-            s_overlay.status_timer = 120;
+            snprintf(s_overlay.status_msg, sizeof(s_overlay.status_msg), "Settings saved to bf2_recomp.ini");
+            s_overlay.status_col = COL_EMERALD;
+            s_overlay.status_timer = 150;
+        } else {
+            snprintf(s_overlay.status_msg, sizeof(s_overlay.status_msg), "Failed to save bf2_recomp.ini");
+            s_overlay.status_col = COL_CRIMSON;
+            s_overlay.status_timer = 150;
         }
         overlay_config_apply_to_runtime(&s_overlay.config);
         return;
     }
 
-    /* Reset Defaults button */
-    float reset_btn_x = mx + 230.0f;
-    if (point_in_rect(mouse_x, mouse_y, reset_btn_x, save_btn_y, 150.0f, btn_h)) {
+    float reset_btn_x = mx + 242.0f;
+    if (point_in_rect(mouse_x, mouse_y, reset_btn_x, btn_y, 165.0f, btn_h)) {
         overlay_config_defaults(&s_overlay.config);
         overlay_config_apply_to_runtime(&s_overlay.config);
-        strncpy(s_overlay.status_msg, "[*] RESTORED FACTORY DEFAULTS (UNSAVED UNTIL APPLY)", sizeof(s_overlay.status_msg) - 1);
-        s_overlay.status_timer = 150;
+        snprintf(s_overlay.status_msg, sizeof(s_overlay.status_msg), "Defaults restored (click Apply & Save to keep)");
+        s_overlay.status_col = COL_AMBER;
+        s_overlay.status_timer = 180;
         return;
     }
 
-    /* Close button */
-    float close_btn_x = mx + mw - 140.0f;
-    if (point_in_rect(mouse_x, mouse_y, close_btn_x, save_btn_y, 120.0f, btn_h)) {
+    float close_btn_x = mx + mw - 165.0f;
+    if (point_in_rect(mouse_x, mouse_y, close_btn_x, btn_y, 145.0f, btn_h)) {
         overlay_set_open(false);
         return;
     }
 
     /* Row clicking & slider drag detection */
-    float content_y = my + 78.0f;
-    float row_h = 36.0f;
+    float content_y = my + 88.0f;
+    float row_h = (s_overlay.active_tab == TAB_CONTROLS) ? 38.0f : 32.0f;
     int max_rows = tab_max_rows(s_overlay.active_tab);
+    float control_x = mx + CTRL_X_OFF;
+    float control_w = mw - CTRL_W_PAD;
 
     for (int r = 0; r < max_rows; r++) {
         float ry = content_y + (float)r * row_h;
-        if (point_in_rect(mouse_x, mouse_y, mx + 20.0f, ry, mw - 40.0f, row_h - 4.0f)) {
+        if (point_in_rect(mouse_x, mouse_y, mx + 20.0f, ry, mw - 40.0f, row_h - 3.0f)) {
             s_overlay.selected_row = r;
 
-            /* Check if clicking on slider or toggle area (right column: mx + 320 to mx + mw - 40) */
-            float control_x = mx + 320.0f;
-            float control_w = mw - 360.0f;
-            if (point_in_rect(mouse_x, mouse_y, control_x, ry, control_w, row_h - 4.0f)) {
+            if (point_in_rect(mouse_x, mouse_y, control_x, ry, control_w, row_h - 3.0f)) {
                 if (s_overlay.active_tab == TAB_DISPLAY) {
-                    if (r == 2 || r == 4 || r == 5) {
+                    if (r == 4 || r == 6 || r == 7 || r == 8) {
                         overlay_adjust_value(1);
                     } else {
                         overlay_adjust_value(mouse_x < control_x + control_w * 0.5f ? -1 : 1);
@@ -497,7 +600,8 @@ void overlay_on_mouse_click(int mouse_x, int mouse_y, bool down)
                     if (r == 4 || r == 5) {
                         overlay_adjust_value(1);
                     } else {
-                        float ratio = ((float)mouse_x - control_x) / (control_w - 70.0f);
+                        float track_w = control_w - 64.0f;
+                        float ratio = ((float)mouse_x - control_x) / track_w;
                         if (ratio < 0.0f) ratio = 0.0f;
                         if (ratio > 1.0f) ratio = 1.0f;
                         OverlayConfig *c = &s_overlay.config;
@@ -513,7 +617,8 @@ void overlay_on_mouse_click(int mouse_x, int mouse_y, bool down)
                     }
                 } else if (s_overlay.active_tab == TAB_TELEMETRY) {
                     if (r == 0) {
-                        float ratio = ((float)mouse_x - control_x) / (control_w - 70.0f);
+                        float track_w = control_w - 64.0f;
+                        float ratio = ((float)mouse_x - control_x) / track_w;
                         if (ratio < 0.0f) ratio = 0.0f;
                         if (ratio > 1.0f) ratio = 1.0f;
                         s_overlay.config.audio_volume = (int)(ratio * 100.0f + 0.5f);
@@ -521,8 +626,10 @@ void overlay_on_mouse_click(int mouse_x, int mouse_y, bool down)
                         overlay_config_apply_to_runtime(&s_overlay.config);
                         s_overlay.dragging_slider = r;
                         s_dragging_tab = TAB_TELEMETRY;
-                    } else {
+                    } else if (r == 1 || r == 2) {
                         overlay_adjust_value(1);
+                    } else {
+                        overlay_adjust_value(mouse_x < control_x + control_w * 0.5f ? -1 : 1);
                     }
                 } else if (s_overlay.active_tab == TAB_NETWORK) {
                     overlay_adjust_value(mouse_x < control_x + control_w * 0.5f ? -1 : 1);
@@ -531,6 +638,95 @@ void overlay_on_mouse_click(int mouse_x, int mouse_y, bool down)
             break;
         }
     }
+}
+
+static uint32_t fps_status_color(double fps)
+{
+    if (fps >= 55.0) return COL_EMERALD;
+    if (fps >= 35.0) return COL_AMBER;
+    return COL_CRIMSON;
+}
+
+static void draw_stepper_control(OverlayBatch *b, float x, float y, float w, float h,
+                                 const char *val_text, uint32_t val_col, int mx, int my)
+{
+    float cap_w = 24.0f;
+    float cy = y + 3.0f;
+    float ch = h - 6.0f;
+    bool hov_l = point_in_rect(mx, my, x, cy, cap_w, ch);
+    bool hov_r = point_in_rect(mx, my, x + w - cap_w, cy, cap_w, ch);
+
+    overlay_draw_rect(b, x, cy, w, ch, COL_CTRL_BG);
+    overlay_draw_rect_outline(b, x, cy, w, ch, 1.0f, COL_BORDER);
+
+    overlay_draw_rect(b, x + 1.0f, cy + 1.0f, cap_w - 1.0f, ch - 2.0f, hov_l ? COL_CTRL_CAP_HOV : COL_CTRL_CAP);
+    overlay_draw_text(b, x + 9.0f, cy + (ch - 12.0f) * 0.5f + 1.0f, 1.0f, "<", hov_l ? COL_TEXT_DARK : COL_TEXT_HI);
+
+    overlay_draw_rect(b, x + w - cap_w, cy + 1.0f, cap_w - 1.0f, ch - 2.0f, hov_r ? COL_CTRL_CAP_HOV : COL_CTRL_CAP);
+    overlay_draw_text(b, x + w - cap_w + 8.0f, cy + (ch - 12.0f) * 0.5f + 1.0f, 1.0f, ">", hov_r ? COL_TEXT_DARK : COL_TEXT_HI);
+
+    float tw = overlay_measure_text(1.0f, val_text);
+    float inner_w = w - 2.0f * cap_w;
+    float tx = x + cap_w + (inner_w - tw) * 0.5f;
+    if (tx < x + cap_w + 4.0f) tx = x + cap_w + 4.0f;
+    overlay_draw_text_shadow(b, tx, cy + (ch - 12.0f) * 0.5f + 1.0f, 1.0f, val_text, val_col, COL_SHADOW);
+}
+
+static void draw_slider_control(OverlayBatch *b, float x, float y, float w, float h,
+                                float ratio, const char *badge_text, uint32_t fill_col)
+{
+    if (ratio < 0.0f) ratio = 0.0f;
+    if (ratio > 1.0f) ratio = 1.0f;
+    float track_w = w - 64.0f;
+    float track_h = 8.0f;
+    float track_y = y + (h - track_h) * 0.5f;
+
+    overlay_draw_rect(b, x, track_y, track_w, track_h, COL_TRACK);
+    if (ratio > 0.005f) {
+        overlay_draw_rect_grad_h(b, x, track_y, track_w * ratio, track_h, COL_CYAN_DARK, fill_col);
+    }
+    overlay_draw_rect_outline(b, x, track_y, track_w, track_h, 1.0f, COL_BORDER);
+
+    float knob_x = x + track_w * ratio - 4.0f;
+    overlay_draw_rect(b, knob_x, track_y - 4.0f, 8.0f, track_h + 8.0f, COL_TEXT_HI);
+    overlay_draw_rect_outline(b, knob_x, track_y - 4.0f, 8.0f, track_h + 8.0f, 1.0f, fill_col);
+
+    /* Value badge */
+    float bx = x + track_w + 8.0f;
+    float bw = 56.0f;
+    float bh = h - 8.0f;
+    float by = y + 4.0f;
+    overlay_draw_rect(b, bx, by, bw, bh, COL_CTRL_BG);
+    overlay_draw_rect_outline(b, bx, by, bw, bh, 1.0f, COL_BORDER);
+    float tw = overlay_measure_text(1.0f, badge_text);
+    overlay_draw_text(b, bx + (bw - tw) * 0.5f, by + (bh - 12.0f) * 0.5f + 1.0f, 1.0f, badge_text, fill_col);
+}
+
+static void draw_row_bg(OverlayBatch *b, float mx, float mw, float ry, float row_h,
+                        int r, bool selected, bool hovered)
+{
+    float rx = mx + 20.0f;
+    float rw = mw - 40.0f;
+    float rh = row_h - 3.0f;
+    if (selected) {
+        overlay_draw_rect_grad_h(b, rx, ry, rw, rh, COL_ROW_SEL_L, COL_ROW_SEL_R);
+        overlay_draw_rect(b, rx, ry, 3.0f, rh, COL_CYAN);
+        overlay_draw_rect_outline(b, rx, ry, rw, rh, 1.0f, COL_CYAN_DIM);
+    } else if (hovered) {
+        overlay_draw_rect(b, rx, ry, rw, rh, COL_ROW_HOVER);
+        overlay_draw_rect_outline(b, rx, ry, rw, rh, 1.0f, COL_BORDER);
+    } else if (r & 1) {
+        overlay_draw_rect(b, rx, ry, rw, rh, COL_ROW_ALT);
+    }
+}
+
+static void draw_card_frame(OverlayBatch *b, float x, float y, float w, float h, const char *title)
+{
+    overlay_draw_rect(b, x, y, w, h, COL_CARD_BG);
+    overlay_draw_rect(b, x, y, w, 22.0f, COL_CARD_HDR);
+    overlay_draw_rect(b, x, y, 3.0f, 22.0f, COL_CYAN);
+    overlay_draw_rect_outline(b, x, y, w, h, 1.0f, COL_BORDER);
+    overlay_draw_text_shadow(b, x + 10.0f, y + 5.0f, 1.0f, title, COL_CYAN_BRIGHT, COL_SHADOW);
 }
 
 static const OverlayBatch *build_overlay_batch(uint32_t screen_w, uint32_t screen_h)
@@ -555,34 +751,41 @@ static const OverlayBatch *build_overlay_batch(uint32_t screen_w, uint32_t scree
     OverlayBatch *b = &s_overlay.batch;
     overlay_batch_clear(b);
 
+    /* Mini In-Game Tactical Pill HUD (when overlay is closed) */
     if (!is_open) {
-        char hud[128];
+        char hud[140];
+        const char *up = s_overlay.config.cas ? "CAS" : "LIN";
         if (net_status.active_sockets > 0) {
-            snprintf(hud, sizeof(hud), "%.1f FPS | %.1fms | %ux | %s P:%u",
-                     live_fps, live_ms, boot_res_scale,
+            snprintf(hud, sizeof(hud), "%.1f FPS  %.1fms  |  %ux %s  |  %s P:%u  |  F1",
+                     live_fps, live_ms, boot_res_scale, up,
                      net_status.connect_target[0] ? "JOIN" : "LAN",
                      net_status.peer_count);
         } else {
-            snprintf(hud, sizeof(hud), "%.1f FPS | %.1fms | %ux HD%s",
-                     live_fps, live_ms, boot_res_scale,
-                     s_overlay.config.audio_mute ? " | MUTED" : "");
+            snprintf(hud, sizeof(hud), "%.1f FPS  %.1fms  |  %ux %s%s  |  F1 Menu",
+                     live_fps, live_ms, boot_res_scale, up,
+                     s_overlay.config.audio_mute ? "  MUTED" : "");
         }
-        overlay_draw_rect(b, 12.0f, 12.0f, 316.0f, 22.0f, 0xB80B0E14);
-        overlay_draw_rect(b, 12.0f, 12.0f, 3.0f, 22.0f, 0xFF38BDF8);
-        overlay_draw_text(b, 20.0f, 17.0f, 1.0f, hud, 0xFFF8FAFC);
+        float pw = overlay_measure_text(1.0f, hud) + 22.0f;
+        uint32_t accent = fps_status_color(live_fps);
+        overlay_draw_rect_grad_h(b, 14.0f, 14.0f, pw, 24.0f,
+                                 OVERLAY_RGBA(7, 13, 24, 215), OVERLAY_RGBA(12, 20, 36, 195));
+        overlay_draw_rect(b, 14.0f, 14.0f, 3.0f, 24.0f, accent);
+        overlay_draw_rect_outline(b, 14.0f, 14.0f, pw, 24.0f, 1.0f, OVERLAY_RGBA(56, 189, 248, 100));
+        overlay_draw_text_shadow(b, 24.0f, 20.0f, 1.0f, hud, COL_TEXT_HI, COL_SHADOW);
         return b;
     }
 
-    /* Handle dragging slider update */
-    float mw = 680.0f;
-    float mh = 440.0f;
+    float mw = MODAL_W;
+    float mh = MODAL_H;
     float mx = ((float)screen_w - mw) * 0.5f;
     float my = ((float)screen_h - mh) * 0.5f;
-    float control_x = mx + 320.0f;
-    float control_w = mw - 360.0f;
+    float control_x = mx + CTRL_X_OFF;
+    float control_w = mw - CTRL_W_PAD;
 
+    /* Handle continuous slider drag */
     if (s_overlay.mouse_down && s_overlay.dragging_slider >= 0 && s_overlay.active_tab == (OverlayTab)s_dragging_tab) {
-        float ratio = ((float)s_overlay.mouse_x - control_x) / (control_w - 70.0f);
+        float track_w = control_w - 64.0f;
+        float ratio = ((float)s_overlay.mouse_x - control_x) / track_w;
         if (ratio < 0.0f) ratio = 0.0f;
         if (ratio > 1.0f) ratio = 1.0f;
         OverlayConfig *c = &s_overlay.config;
@@ -600,251 +803,346 @@ static const OverlayBatch *build_overlay_batch(uint32_t screen_w, uint32_t scree
         overlay_config_apply_to_runtime(c);
     }
 
-    /* 1. Translucent backdrop covering entire screen */
-    overlay_draw_rect(b, 0.0f, 0.0f, (float)screen_w, (float)screen_h, 0x9006090F);
+    /* 1. Translucent Space Backdrop */
+    overlay_draw_rect(b, 0.0f, 0.0f, (float)screen_w, (float)screen_h, COL_BACKDROP);
 
-    /* 2. Main Dialog Frame */
-    overlay_draw_rect(b, mx, my, mw, mh, 0xF20B0E14);
-    overlay_draw_rect_outline(b, mx, my, mw, mh, 1.5f, 0xFF38BDF8);
+    /* 2. Drop Shadow & Main Tactical Frame */
+    overlay_draw_rect(b, mx + 6.0f, my + 8.0f, mw, mh, OVERLAY_RGBA(0, 0, 0, 125));
+    overlay_draw_rect_grad_v(b, mx, my, mw, mh, COL_PANEL_TOP, COL_PANEL_BOT);
+    overlay_draw_rect_outline(b, mx, my, mw, mh, 1.0f, COL_BORDER);
+    overlay_draw_corner_brackets(b, mx - 2.0f, my - 2.0f, mw + 4.0f, mh + 4.0f, 16.0f, 2.0f, COL_CYAN);
 
-    /* Title Bar */
-    overlay_draw_rect(b, mx + 2.0f, my + 2.0f, mw - 4.0f, 30.0f, 0xFF141C2B);
-    overlay_draw_text(b, mx + 16.0f, my + 10.0f, 1.1f,
-                      "[//] STAR WARS: BATTLEFRONT II - SYSTEM CONFIGURATION", 0xFF38BDF8);
+    /* 3. Header Banner */
+    overlay_draw_rect_grad_h(b, mx + 1.0f, my + 1.0f, mw - 2.0f, 42.0f, COL_HEADER_L, COL_HEADER_R);
+    overlay_draw_rect(b, mx + 1.0f, my + 1.0f, 4.0f, 42.0f, COL_CYAN);
+    overlay_draw_rect(b, mx + 1.0f, my + 43.0f, mw - 2.0f, 1.0f, COL_CYAN_DIM);
 
-    /* Close Button [X] */
-    bool hover_close = point_in_rect(s_overlay.mouse_x, s_overlay.mouse_y, mx + mw - 32.0f, my + 6.0f, 24.0f, 20.0f);
-    overlay_draw_rect(b, mx + mw - 32.0f, my + 6.0f, 24.0f, 20.0f, hover_close ? 0xFFEF4444 : 0xFF243048);
-    overlay_draw_text(b, mx + mw - 24.0f, my + 10.0f, 1.0f, "X", 0xFFFFFFFF);
+    overlay_draw_text_shadow(b, mx + 16.0f, my + 9.0f, 1.25f, "STAR WARS: BATTLEFRONT II", COL_TEXT_HI, COL_SHADOW);
+    overlay_draw_text(b, mx + 16.0f, my + 27.0f, 0.85f, "TACTICAL SYSTEM HUD  //  RECOMP v0.1.0", COL_CYAN_BRIGHT);
 
-    /* 3. Navigation Tabs */
-    float tab_y = my + 38.0f;
-    const char *tabs[] = { "[ DISPLAY ]", "[ CONTROLS ]", "[ AUDIO / SYS ]", "[ NETWORK ]" };
-    for (int t = 0; t < TAB_COUNT; t++) {
-        float tx = mx + 20.0f + (float)t * 150.0f;
-        bool is_active = (s_overlay.active_tab == (OverlayTab)t);
-        bool is_hover = point_in_rect(s_overlay.mouse_x, s_overlay.mouse_y, tx, tab_y, 140.0f, 26.0f);
-        uint32_t bg = is_active ? 0xFF38BDF8 : (is_hover ? 0xFF1E293B : 0xFF0F172A);
-        uint32_t fg = is_active ? 0xFF0B0E14 : (is_hover ? 0xFFF8FAFC : 0xFF94A3B8);
-        overlay_draw_rect(b, tx, tab_y, 140.0f, 26.0f, bg);
-        overlay_draw_text(b, tx + 10.0f, tab_y + 7.0f, 1.0f, tabs[t], fg);
+    /* Live FPS Pill inside Header */
+    {
+        char fps_pill[32];
+        snprintf(fps_pill, sizeof(fps_pill), "%.0f FPS  %.1fms", live_fps, live_ms);
+        uint32_t fcol = fps_status_color(live_fps);
+        float fpw = overlay_measure_text(1.0f, fps_pill) + 18.0f;
+        float fpx = mx + mw - 48.0f - fpw;
+        overlay_draw_rect(b, fpx, my + 10.0f, fpw, 22.0f, COL_CTRL_BG);
+        overlay_draw_rect(b, fpx, my + 10.0f, 3.0f, 22.0f, fcol);
+        overlay_draw_rect_outline(b, fpx, my + 10.0f, fpw, 22.0f, 1.0f, fcol);
+        overlay_draw_text(b, fpx + 10.0f, my + 15.0f, 1.0f, fps_pill, fcol);
     }
 
-    /* Content Area */
-    float content_y = my + 78.0f;
-    float row_h = 36.0f;
+    /* Close [X] Button */
+    bool hov_x = point_in_rect(s_overlay.mouse_x, s_overlay.mouse_y, mx + mw - 38.0f, my + 8.0f, 28.0f, 26.0f);
+    overlay_draw_rect(b, mx + mw - 38.0f, my + 8.0f, 28.0f, 26.0f, hov_x ? COL_CRIMSON : COL_CTRL_CAP);
+    overlay_draw_rect_outline(b, mx + mw - 38.0f, my + 8.0f, 28.0f, 26.0f, 1.0f, hov_x ? COL_CRIMSON : COL_BORDER);
+    overlay_draw_text(b, mx + mw - 28.0f, my + 15.0f, 1.0f, "X", COL_TEXT_HI);
+
+    /* 4. Navigation Tab Strip */
+    float tab_y = my + 50.0f;
+    const char *tabs[TAB_COUNT] = { "DISPLAY", "CONTROLS", "AUDIO & SYS", "NETWORK" };
+    for (int t = 0; t < TAB_COUNT; t++) {
+        float tx = mx + 20.0f + (float)t * TAB_STEP;
+        bool active = (s_overlay.active_tab == (OverlayTab)t);
+        bool hover = point_in_rect(s_overlay.mouse_x, s_overlay.mouse_y, tx, tab_y, TAB_W, TAB_H);
+        if (active) {
+            overlay_draw_rect_grad_v(b, tx, tab_y, TAB_W, TAB_H,
+                                     OVERLAY_RGBA(14, 116, 144, 150), OVERLAY_RGBA(15, 23, 42, 230));
+            overlay_draw_rect(b, tx, tab_y + TAB_H - 3.0f, TAB_W, 3.0f, COL_CYAN);
+            overlay_draw_rect_outline(b, tx, tab_y, TAB_W, TAB_H, 1.0f, COL_CYAN_DIM);
+        } else {
+            overlay_draw_rect(b, tx, tab_y, TAB_W, TAB_H, hover ? COL_ROW_HOVER : COL_CTRL_BG);
+            overlay_draw_rect_outline(b, tx, tab_y, TAB_W, TAB_H, 1.0f, COL_BORDER_SOFT);
+        }
+        float tw = overlay_measure_text(1.0f, tabs[t]);
+        overlay_draw_text_shadow(b, tx + (TAB_W - tw) * 0.5f, tab_y + 9.0f, 1.0f,
+                                 tabs[t], active ? COL_CYAN_BRIGHT : (hover ? COL_TEXT_HI : COL_TEXT_DIM), COL_SHADOW);
+    }
+
+    /* 5. Content Region */
+    float content_y = my + 88.0f;
     OverlayConfig *c = &s_overlay.config;
 
     if (s_overlay.active_tab == TAB_DISPLAY) {
-        struct { const char *label; char val[48]; } rows[6];
-        rows[0].label = "Internal 3D Resolution:";
-        snprintf(rows[0].val, sizeof(rows[0].val), "< %dx (%s)%s >", c->res_scale,
-                 c->res_scale == 1 ? "640x480" : c->res_scale == 2 ? "1280x960 HD" :
-                 c->res_scale == 3 ? "1920x1440 QHD" : "2560x1920 4K",
-                 (c->res_scale != (int)boot_res_scale) ? " [RESTART]" : "");
-
-        rows[1].label = "Aspect Ratio Viewport:";
-        snprintf(rows[1].val, sizeof(rows[1].val), "< %s >", c->aspect);
-
-        rows[2].label = "Vertical Sync (VSync):";
-        snprintf(rows[2].val, sizeof(rows[2].val), "[ %s ]", c->vsync ? "ON" : "OFF");
-
-        rows[3].label = "Target FPS Limiter:";
-        snprintf(rows[3].val, sizeof(rows[3].val), "< %s >", c->fps_limit == 0 ? "UNCAPPED" :
-                 c->fps_limit == 60 ? "60 FPS" : c->fps_limit == 120 ? "120 FPS" :
-                 c->fps_limit == 144 ? "144 FPS" : "240 FPS");
-
-        rows[4].label = "FidelityFX Sharpness (CAS):";
-        snprintf(rows[4].val, sizeof(rows[4].val), "[ %s ]", c->cas ? "ON" : "OFF");
-
-        rows[5].label = "FPS & Status HUD Overlay:";
-        snprintf(rows[5].val, sizeof(rows[5].val), "[ %s ]", c->show_fps ? "ON" : "OFF");
-
-        for (int r = 0; r < 6; r++) {
+        float row_h = 32.0f;
+        const char *labels[9] = {
+            "Internal 3D Resolution",
+            "Display Mode",
+            "Window Size",
+            "Aspect Ratio",
+            "Vertical Sync (VSync)",
+            "Target FPS Cap",
+            "FidelityFX Sharpness (CAS)",
+            "Occlusion Culling",
+            "FPS & Telemetry HUD"
+        };
+        for (int r = 0; r < 9; r++) {
             float ry = content_y + (float)r * row_h;
-            bool is_selected = (s_overlay.selected_row == r);
-            if (is_selected) {
-                overlay_draw_rect(b, mx + 16.0f, ry, mw - 32.0f, row_h - 4.0f, 0x3038BDF8);
-                overlay_draw_rect_outline(b, mx + 16.0f, ry, mw - 32.0f, row_h - 4.0f, 1.0f, 0x8038BDF8);
+            bool sel = (s_overlay.selected_row == r);
+            bool hov = point_in_rect(s_overlay.mouse_x, s_overlay.mouse_y, mx + 20.0f, ry, mw - 40.0f, row_h - 3.0f);
+            draw_row_bg(b, mx, mw, ry, row_h, r, sel, hov);
+            overlay_draw_text_shadow(b, mx + 32.0f, ry + 9.0f, 1.0f, labels[r],
+                                     sel ? COL_TEXT_HI : COL_TEXT_MID, COL_SHADOW);
+
+            if (r == 4 || r == 6 || r == 8) {
+                bool on = (r == 4) ? (c->vsync != 0) : (r == 6) ? (c->cas != 0) : (c->show_fps != 0);
+                const char *tag = on ? "ENABLED" : "DISABLED";
+                uint32_t tc = on ? COL_EMERALD : COL_TEXT_DIM;
+                overlay_draw_text(b, control_x, ry + 9.0f, 1.0f, tag, tc);
+                overlay_draw_toggle_pill(b, control_x + control_w - 50.0f, ry + 5.0f, 46.0f, 19.0f,
+                                         on, COL_EMERALD, COL_PILL_OFF, COL_TEXT_HI);
+            } else {
+                char vbuf[64];
+                uint32_t vcol = COL_CYAN_BRIGHT;
+                if (r == 0) {
+                    snprintf(vbuf, sizeof(vbuf), "%dx (%s)%s", c->res_scale,
+                             c->res_scale == 1 ? "640x480" : c->res_scale == 2 ? "1280x960" :
+                             c->res_scale == 3 ? "1920x1440" : "2560x1920",
+                             (c->res_scale != (int)boot_res_scale) ? " [RESTART]" : "");
+                    if (c->res_scale != (int)boot_res_scale) vcol = COL_AMBER;
+                } else if (r == 1) {
+                    snprintf(vbuf, sizeof(vbuf), "%s",
+                             c->fullscreen == 1 ? "Borderless Fullscreen" :
+                             c->fullscreen == 2 ? "Maximized" : "Windowed");
+                } else if (r == 2) {
+                    const char *wl = NULL;
+                    for (int i = 0; i < NUM_WIN_SIZES; i++) {
+                        if (c->window_width == s_win_sizes[i].w && c->window_height == s_win_sizes[i].h) {
+                            wl = s_win_sizes[i].label;
+                            break;
+                        }
+                    }
+                    if (wl) snprintf(vbuf, sizeof(vbuf), "%s", wl);
+                    else snprintf(vbuf, sizeof(vbuf), "%dx%d", c->window_width, c->window_height);
+                } else if (r == 3) {
+                    snprintf(vbuf, sizeof(vbuf), "%s", c->aspect);
+                } else if (r == 5) {
+                    if (c->fps_limit == 0) snprintf(vbuf, sizeof(vbuf), "UNCAPPED");
+                    else snprintf(vbuf, sizeof(vbuf), "%d FPS", c->fps_limit);
+                } else { /* r == 7: Occlusion Culling */
+                    if (c->occlusion_fast) {
+                        snprintf(vbuf, sizeof(vbuf), "Fast (60 FPS)");
+                        vcol = COL_EMERALD;
+                    } else {
+                        snprintf(vbuf, sizeof(vbuf), "Exact (GPU)");
+                        vcol = COL_CYAN_BRIGHT;
+                    }
+                }
+                draw_stepper_control(b, control_x, ry, control_w, row_h - 3.0f, vbuf, vcol,
+                                     s_overlay.mouse_x, s_overlay.mouse_y);
             }
-            overlay_draw_text(b, mx + 26.0f, ry + 10.0f, 1.0f, rows[r].label, 0xFFE2E8F0);
-            uint32_t vc = 0xFF38BDF8;
-            if ((r == 2 && c->vsync) || (r == 4 && c->cas) || (r == 5 && c->show_fps))
-                vc = 0xFF10B981;
-            overlay_draw_text(b, control_x, ry + 10.0f, 1.0f, rows[r].val, vc);
         }
     } else if (s_overlay.active_tab == TAB_CONTROLS) {
+        float row_h = 38.0f;
         struct { const char *label; float val; float min_v; float max_v; int is_toggle; } rows[7] = {
-            { "Mouse Sensitivity:",       c->mouse_sens,     0.1f, 5.0f, 0 },
-            { "Horizontal Sensitivity X:", c->mouse_sens_x,   0.1f, 5.0f, 0 },
-            { "Vertical Sensitivity Y:",   c->mouse_sens_y,   0.1f, 5.0f, 0 },
-            { "Stick Deadzone Comp:",      c->deadzone,       0.0f, 0.5f, 0 },
-            { "EMA Input Smoothing:",      (float)c->mouse_smoothing, 0, 1, 1 },
-            { "Invert Vertical Aim Axis:", (float)c->mouse_invert_y,  0, 1, 1 },
-            { "Aim Saturation (Full):",    (float)c->mouse_full, 8.0f, 128.0f, 0 },
+            { "Mouse Sensitivity",        c->mouse_sens,              0.1f,   5.0f, 0 },
+            { "Horizontal Sensitivity X", c->mouse_sens_x,            0.1f,   5.0f, 0 },
+            { "Vertical Sensitivity Y",   c->mouse_sens_y,            0.1f,   5.0f, 0 },
+            { "Stick Deadzone Comp",      c->deadzone,                0.0f,   0.5f, 0 },
+            { "EMA Input Smoothing",      (float)c->mouse_smoothing,  0.0f,   1.0f, 1 },
+            { "Invert Vertical Aim Axis", (float)c->mouse_invert_y,   0.0f,   1.0f, 1 },
+            { "Aim Saturation (Full)",    (float)c->mouse_full,       8.0f, 128.0f, 0 },
         };
-
         for (int r = 0; r < 7; r++) {
             float ry = content_y + (float)r * row_h;
-            bool is_selected = (s_overlay.selected_row == r);
-            if (is_selected) {
-                overlay_draw_rect(b, mx + 16.0f, ry, mw - 32.0f, row_h - 4.0f, 0x3038BDF8);
-                overlay_draw_rect_outline(b, mx + 16.0f, ry, mw - 32.0f, row_h - 4.0f, 1.0f, 0x8038BDF8);
-            }
-            overlay_draw_text(b, mx + 26.0f, ry + 10.0f, 1.0f, rows[r].label, 0xFFE2E8F0);
-
+            bool sel = (s_overlay.selected_row == r);
+            bool hov = point_in_rect(s_overlay.mouse_x, s_overlay.mouse_y, mx + 20.0f, ry, mw - 40.0f, row_h - 3.0f);
+            draw_row_bg(b, mx, mw, ry, row_h, r, sel, hov);
+            overlay_draw_text_shadow(b, mx + 32.0f, ry + 12.0f, 1.0f, rows[r].label,
+                                     sel ? COL_TEXT_HI : COL_TEXT_MID, COL_SHADOW);
             if (rows[r].is_toggle) {
-                const char *ts = rows[r].val > 0.5f ? "[ ON ]" : "[ OFF ]";
-                uint32_t tc = rows[r].val > 0.5f ? 0xFF10B981 : 0xFF94A3B8;
-                overlay_draw_text(b, control_x, ry + 10.0f, 1.0f, ts, tc);
+                bool on = rows[r].val > 0.5f;
+                overlay_draw_text(b, control_x, ry + 12.0f, 1.0f, on ? "ENABLED" : "DISABLED",
+                                  on ? COL_EMERALD : COL_TEXT_DIM);
+                overlay_draw_toggle_pill(b, control_x + control_w - 50.0f, ry + 8.0f, 46.0f, 19.0f,
+                                         on, COL_EMERALD, COL_PILL_OFF, COL_TEXT_HI);
             } else {
-                /* Slider track */
-                float sw = control_w - 70.0f;
-                float sh = 8.0f;
-                float sy = ry + 12.0f;
-                overlay_draw_rect(b, control_x, sy, sw, sh, 0xFF1E293B);
-                overlay_draw_rect_outline(b, control_x, sy, sw, sh, 1.0f, 0xFF475569);
-
                 float ratio = (rows[r].val - rows[r].min_v) / (rows[r].max_v - rows[r].min_v);
-                if (ratio < 0.0f) ratio = 0.0f;
-                if (ratio > 1.0f) ratio = 1.0f;
-
-                /* Filled bar and handle */
-                overlay_draw_rect(b, control_x, sy, sw * ratio, sh, 0xFF38BDF8);
-                overlay_draw_rect(b, control_x + sw * ratio - 3.0f, sy - 3.0f, 6.0f, sh + 6.0f, 0xFFF8FAFC);
-
-                /* Value text */
-                char val_str[16];
-                if (r == 6) {
-                    snprintf(val_str, sizeof(val_str), "%d", (int)rows[r].val);
-                } else {
-                    snprintf(val_str, sizeof(val_str), "%.2f", rows[r].val);
-                }
-                overlay_draw_text(b, control_x + sw + 10.0f, ry + 10.0f, 1.0f, val_str, 0xFF38BDF8);
+                char vstr[16];
+                if (r == 6) snprintf(vstr, sizeof(vstr), "%d", (int)rows[r].val);
+                else snprintf(vstr, sizeof(vstr), "%.2f", rows[r].val);
+                draw_slider_control(b, control_x, ry, control_w, row_h - 3.0f, ratio, vstr, COL_CYAN);
             }
         }
     } else if (s_overlay.active_tab == TAB_TELEMETRY) {
-        /* Audio Controls + Live GPU/Engine Telemetry */
-        for (int r = 0; r < 2; r++) {
+        float row_h = 32.0f;
+        const char *labels[4] = {
+            "Master Game Volume",
+            "Mute Game Audio",
+            "3D Spatial Audio (HRTF)",
+            "Audio Buffer Depth"
+        };
+        for (int r = 0; r < 4; r++) {
             float ry = content_y + (float)r * row_h;
-            if (s_overlay.selected_row == r) {
-                overlay_draw_rect(b, mx + 16.0f, ry, mw - 32.0f, row_h - 4.0f, 0x3038BDF8);
-                overlay_draw_rect_outline(b, mx + 16.0f, ry, mw - 32.0f, row_h - 4.0f, 1.0f, 0x8038BDF8);
-            }
+            bool sel = (s_overlay.selected_row == r);
+            bool hov = point_in_rect(s_overlay.mouse_x, s_overlay.mouse_y, mx + 20.0f, ry, mw - 40.0f, row_h - 3.0f);
+            draw_row_bg(b, mx, mw, ry, row_h, r, sel, hov);
+            overlay_draw_text_shadow(b, mx + 32.0f, ry + 9.0f, 1.0f, labels[r],
+                                     sel ? COL_TEXT_HI : COL_TEXT_MID, COL_SHADOW);
             if (r == 0) {
-                overlay_draw_text(b, mx + 26.0f, ry + 10.0f, 1.0f, "Master Game Audio Volume:", 0xFFE2E8F0);
-                float sw = control_w - 70.0f;
-                float sy = ry + 12.0f;
-                float ratio = (float)c->audio_volume / 100.0f;
-                overlay_draw_rect(b, control_x, sy, sw, 8.0f, 0xFF1E293B);
-                overlay_draw_rect_outline(b, control_x, sy, sw, 8.0f, 1.0f, 0xFF475569);
-                overlay_draw_rect(b, control_x, sy, sw * ratio, 8.0f, c->audio_mute ? 0xFF64748B : 0xFF38BDF8);
-                overlay_draw_rect(b, control_x + sw * ratio - 3.0f, sy - 3.0f, 6.0f, 14.0f, 0xFFF8FAFC);
                 char vs[16];
                 snprintf(vs, sizeof(vs), "%d%%", c->audio_volume);
-                overlay_draw_text(b, control_x + sw + 10.0f, ry + 10.0f, 1.0f, vs, 0xFF38BDF8);
+                draw_slider_control(b, control_x, ry, control_w, row_h - 3.0f,
+                                    (float)c->audio_volume / 100.0f, vs,
+                                    c->audio_mute ? COL_TEXT_DIM : COL_CYAN);
+            } else if (r == 1) {
+                bool muted = c->audio_mute != 0;
+                overlay_draw_text(b, control_x, ry + 9.0f, 1.0f, muted ? "MUTED" : "ACTIVE",
+                                  muted ? COL_CRIMSON : COL_EMERALD);
+                overlay_draw_toggle_pill(b, control_x + control_w - 50.0f, ry + 5.0f, 46.0f, 19.0f,
+                                         muted, COL_CRIMSON, COL_EMERALD_BG, COL_TEXT_HI);
+            } else if (r == 2) {
+                bool hrtf = c->audio_hrtf != 0;
+                overlay_draw_text(b, control_x, ry + 9.0f, 1.0f, hrtf ? "ENABLED" : "OFF (FAST)",
+                                  hrtf ? COL_EMERALD : COL_AMBER);
+                overlay_draw_toggle_pill(b, control_x + control_w - 50.0f, ry + 5.0f, 46.0f, 19.0f,
+                                         hrtf, COL_EMERALD, COL_PILL_OFF, COL_TEXT_HI);
             } else {
-                overlay_draw_text(b, mx + 26.0f, ry + 10.0f, 1.0f, "Mute Game Audio (Software):", 0xFFE2E8F0);
-                overlay_draw_text(b, control_x, ry + 10.0f, 1.0f,
-                                  c->audio_mute ? "[ MUTED ]" : "[ ACTIVE ]",
-                                  c->audio_mute ? 0xFFEF4444 : 0xFF10B981);
+                char dbuf[40];
+                bool dirty = (s_boot_audio_bufs >= 0 && c->audio_buffer_count != s_boot_audio_bufs);
+                snprintf(dbuf, sizeof(dbuf), "%d buffers%s", c->audio_buffer_count, dirty ? " [RESTART]" : "");
+                draw_stepper_control(b, control_x, ry, control_w, row_h - 3.0f, dbuf,
+                                     dirty ? COL_AMBER : COL_CYAN_BRIGHT, s_overlay.mouse_x, s_overlay.mouse_y);
             }
         }
 
-        overlay_draw_rect(b, mx + 20.0f, content_y + 78.0f, mw - 40.0f, 1.0f, 0xFF1E293B);
+        /* Lower Telemetry Deck: 2 Side-by-Side Tactical Cards */
+        float deck_y = content_y + 138.0f;
+        float deck_h = 160.0f;
+        float lw = 344.0f;
+        float rw = mw - 40.0f - lw - 12.0f;
+        float lx = mx + 20.0f;
+        float rx = lx + lw + 12.0f;
 
-        char l1[96], l2[96], l3[96], l4[96];
-        snprintf(l1, sizeof(l1), "LIVE PERF:  %.1f FPS (%.2f ms) | DRAWS/FRAME: %u | TOTAL: %llu",
-                 live_fps, live_ms, draws_in_frame, (unsigned long long)total_draws);
+        draw_card_frame(b, lx, deck_y, lw, deck_h, "FRAME-TIME GRAPH (LINE = 60 FPS)");
+        float hist[64];
+        int hist_n = 0;
+        gpu_world_get_frame_history(hist, 64, &hist_n);
+        overlay_draw_sparkline(b, lx + 10.0f, deck_y + 32.0f, lw - 20.0f, 82.0f,
+                               hist, hist_n, 0.0f, 50.0f, 16.67f,
+                               COL_EMERALD, COL_AMBER, COL_CRIMSON, COL_CYAN_BRIGHT);
+        char g1[64], g2[64];
+        snprintf(g1, sizeof(g1), "FPS: %.1f   FRAME: %.2f ms", live_fps, live_ms);
+        snprintf(g2, sizeof(g2), "DRAWS/FRAME: %u   SAMPLES: %d", draws_in_frame, hist_n);
+        overlay_draw_text(b, lx + 10.0f, deck_y + 122.0f, 1.0f, g1, fps_status_color(live_fps));
+        overlay_draw_text(b, lx + 10.0f, deck_y + 140.0f, 1.0f, g2, COL_TEXT_DIM);
+
+        draw_card_frame(b, rx, deck_y, rw, deck_h, "SYSTEM DIAGNOSTICS");
+        char adapter[128] = {0};
+        gpu_world_get_adapter_name(adapter, sizeof(adapter));
+        if (strlen(adapter) > 30) { adapter[27] = '.'; adapter[28] = '.'; adapter[29] = '.'; adapter[30] = '\0'; }
+        char d1[64], d2[64], d3[64], d4[64], d5[64];
 #ifdef _WIN32
-        const char *renderer = "D3D11";
-        const char *shader_backend = "HLSL JIT (DXBC Cache)";
+        const char *api = "D3D11 + HLSL JIT";
 #else
-        const char *renderer = "OpenGL";
-        const char *shader_backend = "GLSL JIT";
+        const char *api = "OpenGL 4.3 + GLSL";
 #endif
-        snprintf(l2, sizeof(l2), "DISPLAY:    %s %ux (%ux%u) | Swap: %ux%u | Upscaler: %s",
-                 renderer, boot_res_scale, 640u * boot_res_scale, 480u * boot_res_scale,
-                 screen_w, screen_h, c->cas ? "FidelityFX CAS" : "Bilinear");
-        snprintf(l3, sizeof(l3), "AUDIO PIPE: MCPX APU Software Master Gain %d%% (%s)",
-                 c->audio_volume, c->audio_mute ? "MUTED" : "STREAMING");
-        snprintf(l4, sizeof(l4), "SHADERS:    %s", shader_backend);
-
-        overlay_draw_text(b, mx + 26.0f, content_y + 92.0f, 1.0f, l1, 0xFF38BDF8);
-        overlay_draw_text(b, mx + 26.0f, content_y + 118.0f, 1.0f, l2, 0xFFE2E8F0);
-        overlay_draw_text(b, mx + 26.0f, content_y + 144.0f, 1.0f, l3, 0xFFE2E8F0);
-        overlay_draw_text(b, mx + 26.0f, content_y + 170.0f, 1.0f, l4, 0xFFE2E8F0);
-        overlay_draw_text(b, mx + 26.0f, content_y + 202.0f, 1.0f,
-                          "HOTKEYS: F1/Home=Overlay | F9=Mouse Lock | F11=Fullscreen | F12=Shot", 0xFF94A3B8);
+        snprintf(d1, sizeof(d1), "GPU:  %s", adapter[0] ? adapter : "Hardware GPU");
+        snprintf(d2, sizeof(d2), "API:  %s", api);
+        snprintf(d3, sizeof(d3), "INT:  %ux (%ux%u)", boot_res_scale, 640u * boot_res_scale, 480u * boot_res_scale);
+        snprintf(d4, sizeof(d4), "OUT:  %ux%u  |  %s", screen_w, screen_h, c->cas ? "CAS ON" : "LINEAR");
+        snprintf(d5, sizeof(d5), "CULL: %s  |  APU: %d%% %s",
+                 c->occlusion_fast ? "FAST" : "EXACT",
+                 c->audio_volume, c->audio_hrtf ? "HRTF" : "DRY");
+        overlay_draw_text(b, rx + 10.0f, deck_y + 34.0f, 1.0f, d1, COL_CYAN_BRIGHT);
+        overlay_draw_text(b, rx + 10.0f, deck_y + 56.0f, 1.0f, d2, COL_TEXT_MID);
+        overlay_draw_text(b, rx + 10.0f, deck_y + 78.0f, 1.0f, d3, COL_TEXT_MID);
+        overlay_draw_text(b, rx + 10.0f, deck_y + 100.0f, 1.0f, d4, COL_TEXT_MID);
+        overlay_draw_text(b, rx + 10.0f, deck_y + 122.0f, 1.0f, d5, c->occlusion_fast ? COL_EMERALD : COL_TEXT_HI);
     } else {
-        /* TAB_NETWORK: Live XNet HLE & LAN Multiplayer Status */
+        /* TAB_NETWORK */
+        float row_h = 34.0f;
         float ry = content_y;
-        if (s_overlay.selected_row == 0) {
-            overlay_draw_rect(b, mx + 16.0f, ry, mw - 32.0f, row_h - 4.0f, 0x3038BDF8);
-            overlay_draw_rect_outline(b, mx + 16.0f, ry, mw - 32.0f, row_h - 4.0f, 1.0f, 0x8038BDF8);
-        }
-        overlay_draw_text(b, mx + 26.0f, ry + 10.0f, 1.0f, "Port Offset (Applies After Restart):", 0xFFE2E8F0);
+        bool sel = (s_overlay.selected_row == 0);
+        bool hov = point_in_rect(s_overlay.mouse_x, s_overlay.mouse_y, mx + 20.0f, ry, mw - 40.0f, row_h - 3.0f);
+        draw_row_bg(b, mx, mw, ry, row_h, 0, sel, hov);
+        overlay_draw_text_shadow(b, mx + 32.0f, ry + 10.0f, 1.0f,
+                                 "Multi-Instance Port Offset [RESTART]", sel ? COL_TEXT_HI : COL_TEXT_MID, COL_SHADOW);
         char port_str[32];
-        snprintf(port_str, sizeof(port_str), "< +%d %s>",
-                 c->net_port_base, c->net_port_base == 0 ? "(STD)" : "(OFFSET)");
-        overlay_draw_text(b, control_x, ry + 10.0f, 1.0f, port_str, 0xFF38BDF8);
+        snprintf(port_str, sizeof(port_str), "+%d %s", c->net_port_base, c->net_port_base == 0 ? "(STD)" : "(ALT)");
+        draw_stepper_control(b, control_x, ry, control_w, row_h - 3.0f, port_str, COL_CYAN_BRIGHT,
+                             s_overlay.mouse_x, s_overlay.mouse_y);
 
-        overlay_draw_rect(b, mx + 20.0f, content_y + 42.0f, mw - 40.0f, 1.0f, 0xFF1E293B);
+        float deck_y = content_y + 46.0f;
+        float deck_h = 224.0f;
+        float lw = 344.0f;
+        float rw = mw - 40.0f - lw - 12.0f;
+        float lx = mx + 20.0f;
+        float rx = lx + lw + 12.0f;
 
-        char n1[96], n2[96], n3[96], n4[96], n5[96], n6[96];
-        snprintf(n1, sizeof(n1), "PROFILE:   Callsign: %s | Session: %s",
-                 c->player_name, c->session_name);
-        snprintf(n2, sizeof(n2), "ADDRESS:   LAN IPv4: %s | Virtual XNADDR: %s",
-                 net_status.local_ip_str[0] ? net_status.local_ip_str : "0.0.0.0",
-                 net_status.virtual_ip_str[0] ? net_status.virtual_ip_str : "127.0.0.1");
-        snprintf(n3, sizeof(n3), "PORTS:     Game UDP: %u | Disc UDP: %u | Beacon: %u",
+        draw_card_frame(b, lx, deck_y, lw, deck_h, "PROFILE & ADDRESSING");
+        char p1[64], p2[64], p3[64], p4[64], p5[80];
+        snprintf(p1, sizeof(p1), "CALLSIGN:  %s", c->player_name);
+        snprintf(p2, sizeof(p2), "SESSION:   %s", c->session_name);
+        snprintf(p3, sizeof(p3), "LAN IPv4:  %s", net_status.local_ip_str[0] ? net_status.local_ip_str : "0.0.0.0");
+        snprintf(p4, sizeof(p4), "XNADDR:    %s", net_status.virtual_ip_str[0] ? net_status.virtual_ip_str : "127.0.0.1");
+        snprintf(p5, sizeof(p5), "TARGET:    %s", net_status.connect_target[0] ? net_status.connect_target : "System Link Broadcast");
+        overlay_draw_text(b, lx + 12.0f, deck_y + 38.0f, 1.0f, p1, COL_CYAN_BRIGHT);
+        overlay_draw_text(b, lx + 12.0f, deck_y + 66.0f, 1.0f, p2, COL_TEXT_HI);
+        overlay_draw_text(b, lx + 12.0f, deck_y + 94.0f, 1.0f, p3, COL_TEXT_MID);
+        overlay_draw_text(b, lx + 12.0f, deck_y + 122.0f, 1.0f, p4, COL_TEXT_MID);
+        overlay_draw_text(b, lx + 12.0f, deck_y + 150.0f, 1.0f, p5, COL_TEXT_DIM);
+
+        draw_card_frame(b, rx, deck_y, rw, deck_h, "XNET HLE LINK STATUS");
+        char s1[64], s2[64], s3[64], s4[64], s5[64];
+        snprintf(s1, sizeof(s1), "ENGINE:    %s", net_status.initialized ? "ONLINE" : "STANDBY");
+        snprintf(s2, sizeof(s2), "GAME UDP:  %u  |  DISC: %u",
                  net_status.bound_game_port ? net_status.bound_game_port : (uint16_t)(1000u + net_status.port_offset),
-                 net_status.bound_disc_port ? net_status.bound_disc_port : (uint16_t)(1001u + net_status.port_offset),
-                 (uint16_t)(3658u + net_status.port_offset));
-        snprintf(n4, sizeof(n4), "XNET HLE:  %s | Sockets: %u | Peers: %u | Keys: %u",
-                 net_status.initialized ? "ACTIVE" : "STANDBY",
+                 net_status.bound_disc_port ? net_status.bound_disc_port : (uint16_t)(1001u + net_status.port_offset));
+        snprintf(s3, sizeof(s3), "BEACON:    UDP %u", (uint16_t)(3658u + net_status.port_offset));
+        snprintf(s4, sizeof(s4), "SOCKETS:   %u  |  PEERS: %u  |  K:%u",
                  net_status.active_sockets, net_status.peer_count, net_status.registered_keys);
-        snprintf(n5, sizeof(n5), "TRAFFIC:   TX: %llu pkts (%llu B) | RX: %llu pkts (%llu B)",
-                 (unsigned long long)net_status.packets_sent, (unsigned long long)net_status.bytes_sent,
-                 (unsigned long long)net_status.packets_recv, (unsigned long long)net_status.bytes_recv);
-        snprintf(n6, sizeof(n6), "TARGET:    %s",
-                 net_status.connect_target[0] ? net_status.connect_target : "Listening for System Link LAN & Direct IP");
-
-        overlay_draw_text(b, mx + 26.0f, content_y + 56.0f, 1.0f, n1, 0xFF38BDF8);
-        overlay_draw_text(b, mx + 26.0f, content_y + 82.0f, 1.0f, n2, 0xFFE2E8F0);
-        overlay_draw_text(b, mx + 26.0f, content_y + 108.0f, 1.0f, n3, 0xFFE2E8F0);
-        overlay_draw_text(b, mx + 26.0f, content_y + 134.0f, 1.0f, n4,
-                          net_status.initialized ? 0xFF10B981 : 0xFF94A3B8);
-        overlay_draw_text(b, mx + 26.0f, content_y + 160.0f, 1.0f, n5, 0xFFE2E8F0);
-        overlay_draw_text(b, mx + 26.0f, content_y + 186.0f, 1.0f, n6, 0xFF38BDF8);
-        overlay_draw_text(b, mx + 26.0f, content_y + 218.0f, 1.0f,
-                          "TIP: Use Desktop Launcher Server Browser to discover/join or host", 0xFF94A3B8);
+        snprintf(s5, sizeof(s5), "TX/RX:     %llu / %llu pkts",
+                 (unsigned long long)net_status.packets_sent, (unsigned long long)net_status.packets_recv);
+        overlay_draw_text(b, rx + 12.0f, deck_y + 38.0f, 1.0f, s1,
+                          net_status.initialized ? COL_EMERALD : COL_TEXT_DIM);
+        overlay_draw_text(b, rx + 12.0f, deck_y + 66.0f, 1.0f, s2, COL_TEXT_HI);
+        overlay_draw_text(b, rx + 12.0f, deck_y + 94.0f, 1.0f, s3, COL_TEXT_MID);
+        overlay_draw_text(b, rx + 12.0f, deck_y + 122.0f, 1.0f, s4, COL_TEXT_MID);
+        overlay_draw_text(b, rx + 12.0f, deck_y + 150.0f, 1.0f, s5, COL_CYAN_BRIGHT);
+        overlay_draw_text(b, rx + 12.0f, deck_y + 188.0f, 0.9f,
+                          "Launch with /connect IP for Direct Join", COL_TEXT_DIM);
     }
 
+    /* 6. Status Toast */
     if (s_overlay.status_timer > 0) {
         s_overlay.status_timer--;
-        overlay_draw_text(b, mx + 20.0f, my + mh - 66.0f, 1.0f, s_overlay.status_msg, 0xFF10B981);
+        float ty = my + mh - 86.0f;
+        float tw = overlay_measure_text(1.0f, s_overlay.status_msg) + 24.0f;
+        overlay_draw_rect(b, mx + 20.0f, ty, tw, 20.0f, COL_CTRL_BG);
+        overlay_draw_rect(b, mx + 20.0f, ty, 3.0f, 20.0f, s_overlay.status_col);
+        overlay_draw_text(b, mx + 30.0f, ty + 4.0f, 1.0f, s_overlay.status_msg, s_overlay.status_col);
     }
 
-    /* Footer Buttons */
-    float btn_w = 200.0f;
-    float btn_h = 30.0f;
-    float save_btn_x = mx + 20.0f;
-    float save_btn_y = my + mh - 44.0f;
-    bool hover_save = point_in_rect(s_overlay.mouse_x, s_overlay.mouse_y, save_btn_x, save_btn_y, btn_w, btn_h);
+    /* 7. Footer Buttons */
+    float btn_y = my + mh - 60.0f;
+    float btn_h = 34.0f;
 
-    overlay_draw_rect(b, save_btn_x, save_btn_y, btn_w, btn_h, hover_save ? 0xFF0284C7 : 0xFF38BDF8);
-    overlay_draw_text(b, save_btn_x + 14.0f, save_btn_y + 9.0f, 1.0f, "[ APPLY & SAVE TO INI ]", 0xFF0B0E14);
+    float save_x = mx + 20.0f;
+    bool hov_save = point_in_rect(s_overlay.mouse_x, s_overlay.mouse_y, save_x, btn_y, 210.0f, btn_h);
+    overlay_draw_rect_grad_h(b, save_x, btn_y, 210.0f, btn_h,
+                             hov_save ? COL_CYAN_BRIGHT : COL_CYAN, hov_save ? COL_CYAN : COL_CYAN_DARK);
+    overlay_draw_rect_outline(b, save_x, btn_y, 210.0f, btn_h, 1.0f, COL_CYAN_BRIGHT);
+    overlay_draw_text(b, save_x + 36.0f, btn_y + 11.0f, 1.0f, "APPLY & SAVE INI", COL_TEXT_DARK);
 
-    float reset_btn_x = mx + 230.0f;
-    bool hover_reset = point_in_rect(s_overlay.mouse_x, s_overlay.mouse_y, reset_btn_x, save_btn_y, 150.0f, btn_h);
-    overlay_draw_rect(b, reset_btn_x, save_btn_y, 150.0f, btn_h, hover_reset ? 0xFF334155 : 0xFF1E293B);
-    overlay_draw_text(b, reset_btn_x + 12.0f, save_btn_y + 9.0f, 1.0f, "[ RESET DEFAULTS ]", 0xFFF8FAFC);
+    float reset_x = mx + 242.0f;
+    bool hov_reset = point_in_rect(s_overlay.mouse_x, s_overlay.mouse_y, reset_x, btn_y, 165.0f, btn_h);
+    overlay_draw_rect(b, reset_x, btn_y, 165.0f, btn_h, hov_reset ? COL_ROW_HOVER : COL_CTRL_BG);
+    overlay_draw_rect_outline(b, reset_x, btn_y, 165.0f, btn_h, 1.0f, hov_reset ? COL_AMBER : COL_BORDER);
+    overlay_draw_text(b, reset_x + 26.0f, btn_y + 11.0f, 1.0f, "RESET DEFAULTS", hov_reset ? COL_AMBER : COL_TEXT_HI);
 
-    float close_btn_x = mx + mw - 140.0f;
-    bool hover_close_btn = point_in_rect(s_overlay.mouse_x, s_overlay.mouse_y, close_btn_x, save_btn_y, 120.0f, btn_h);
-    overlay_draw_rect(b, close_btn_x, save_btn_y, 120.0f, btn_h, hover_close_btn ? 0xFF334155 : 0xFF1E293B);
-    overlay_draw_text(b, close_btn_x + 14.0f, save_btn_y + 9.0f, 1.0f, "[ CLOSE (ESC) ]", 0xFFF8FAFC);
+    float close_x = mx + mw - 165.0f;
+    bool hov_close = point_in_rect(s_overlay.mouse_x, s_overlay.mouse_y, close_x, btn_y, 145.0f, btn_h);
+    overlay_draw_rect(b, close_x, btn_y, 145.0f, btn_h, hov_close ? COL_ROW_HOVER : COL_CTRL_BG);
+    overlay_draw_rect_outline(b, close_x, btn_y, 145.0f, btn_h, 1.0f, hov_close ? COL_CYAN : COL_BORDER);
+    overlay_draw_text(b, close_x + 28.0f, btn_y + 11.0f, 1.0f, "CLOSE (ESC)", COL_TEXT_HI);
+
+    /* 8. Bottom Hotkey Bar */
+    overlay_draw_rect(b, mx + 1.0f, my + mh - 20.0f, mw - 2.0f, 19.0f, OVERLAY_RGBA(5, 8, 15, 220));
+    const char *keys = "F1/HOME: Menu  |  F9: Mouse Lock  |  F11: Fullscreen  |  F12: Shot  |  Arrows: Tune";
+    float kw = overlay_measure_text(0.85f, keys);
+    overlay_draw_text(b, mx + (mw - kw) * 0.5f, my + mh - 15.0f, 0.85f, keys, COL_TEXT_DIM);
 
     return b;
 }
@@ -856,9 +1154,9 @@ void overlay_render(ID3D11RenderTargetView *backbuffer_rtv, uint32_t screen_w, u
         return;
     const OverlayBatch *b = build_overlay_batch(screen_w, screen_h);
     if (!b || b->count == 0) return;
-    UINT vert_count = b->count > 1024 * 6 ? 1024 * 6 : b->count;
+    UINT max_verts = OVERLAY_MAX_QUADS * 6;
+    UINT vert_count = b->count > max_verts ? max_verts : b->count;
 
-    /* Update dynamic vertex buffer */
     D3D11_MAPPED_SUBRESOURCE mapped;
     HRESULT hr = ID3D11DeviceContext_Map(s_overlay.context, (ID3D11Resource *)s_overlay.vb,
                                          0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
@@ -869,7 +1167,6 @@ void overlay_render(ID3D11RenderTargetView *backbuffer_rtv, uint32_t screen_w, u
         return;
     }
 
-    /* Update screen constant buffer */
     hr = ID3D11DeviceContext_Map(s_overlay.context, (ID3D11Resource *)s_overlay.cb_screen,
                                  0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
     if (SUCCEEDED(hr)) {
@@ -878,7 +1175,6 @@ void overlay_render(ID3D11RenderTargetView *backbuffer_rtv, uint32_t screen_w, u
         ID3D11DeviceContext_Unmap(s_overlay.context, (ID3D11Resource *)s_overlay.cb_screen, 0);
     }
 
-    /* Set pipeline state */
     ID3D11DeviceContext_OMSetRenderTargets(s_overlay.context, 1, &backbuffer_rtv, NULL);
 
     D3D11_VIEWPORT vp = {0};
@@ -905,7 +1201,6 @@ void overlay_render(ID3D11RenderTargetView *backbuffer_rtv, uint32_t screen_w, u
     ID3D11DeviceContext_OMSetBlendState(s_overlay.context, s_overlay.blend_state, blend_factor, 0xFFFFFFFF);
     ID3D11DeviceContext_OMSetDepthStencilState(s_overlay.context, NULL, 0);
 
-    /* Draw full batch */
     ID3D11DeviceContext_Draw(s_overlay.context, vert_count, 0);
 }
 #else
@@ -971,7 +1266,7 @@ bool overlay_init_gl(void)
 
     xbox_FramebufferWindowLockOverlay();
     load_overlay_config();
-    overlay_batch_init(&s_overlay.batch, 512);
+    overlay_batch_init(&s_overlay.batch, 2048);
     xbox_FramebufferWindowUnlockOverlay();
     return true;
 }

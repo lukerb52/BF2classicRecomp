@@ -18,6 +18,24 @@ void mkb_apply_live_config(double sens, double sens_x, double sens_y, double dz,
 }
 void xbox_apu_set_volume(int percent) { (void)percent; }
 void xbox_apu_set_muted(int muted) { (void)muted; }
+void xbox_apu_set_hrtf(int enabled) { (void)enabled; }
+void gpu_world_set_occlusion_conservative(int enabled) { (void)enabled; }
+void gpu_world_get_frame_history(float *out_ms, int max_count, int *out_count)
+{
+    (void)out_ms; (void)max_count;
+    if (out_count) *out_count = 0;
+}
+void gpu_world_get_adapter_name(char *out, size_t cap)
+{
+    if (out && cap) { strncpy(out, "Test GPU", cap - 1); out[cap - 1] = '\0'; }
+}
+#ifdef _WIN32
+void xbox_FramebufferWindowApplyDisplay(int mode, int client_w, int client_h)
+{
+    (void)mode; (void)client_w; (void)client_h;
+}
+int xbox_FramebufferWindowGetMode(void) { return 0; }
+#endif
 void gpu_world_get_telemetry(double *fps, double *ms, uint32_t *rs, uint32_t *d, uint64_t *tot)
 {
     if (fps) *fps = 60.0;
@@ -60,6 +78,28 @@ int main(void)
     assert(cfg->res_scale == 3);
     overlay_adjust_value(-1);
     assert(cfg->res_scale == 2);
+    // Row 1 is Display Mode (0=Windowed, 1=Borderless Fullscreen, 2=Maximized)
+    overlay_navigate(1);
+    cfg->fullscreen = 0;
+    overlay_adjust_value(1);
+    assert(cfg->fullscreen == 1);
+    overlay_adjust_value(1);
+    assert(cfg->fullscreen == 2);
+    // Row 2 is Window Size preset (sets fullscreen back to 0)
+    overlay_navigate(1);
+    cfg->window_width = 1280;
+    cfg->window_height = 720;
+    overlay_adjust_value(1);
+    assert(cfg->window_width == 1366 && cfg->window_height == 768 && cfg->fullscreen == 0);
+    overlay_adjust_value(-1);
+    assert(cfg->window_width == 1280 && cfg->window_height == 720);
+    // Navigate to Row 7: Occlusion Culling (Exact / Fast 60 FPS)
+    overlay_navigate(5);
+    cfg->occlusion_fast = 0;
+    overlay_adjust_value(1);
+    assert(cfg->occlusion_fast == 1);
+    overlay_adjust_value(1);
+    assert(cfg->occlusion_fast == 0);
     printf("  [PASS] overlay_adjust_value on Display tab\n");
 
     // Switch to Controls Tab
@@ -72,7 +112,7 @@ int main(void)
     assert(fabsf(cfg->mouse_sens - 1.4f) < 0.01f);
     printf("  [PASS] overlay_adjust_value on Controls tab\n");
 
-    // Switch to Audio / Sys Tab: Row 0 volume, Row 1 mute
+    // Switch to Audio / Sys Tab: Row 0 volume, Row 1 mute, Row 2 HRTF, Row 3 buffer depth
     overlay_next_tab();
     cfg->audio_volume = 80;
     overlay_adjust_value(-1); // -5%
@@ -81,6 +121,14 @@ int main(void)
     cfg->audio_mute = 0;
     overlay_adjust_value(1);
     assert(cfg->audio_mute == 1);
+    overlay_navigate(1);
+    cfg->audio_hrtf = 1;
+    overlay_adjust_value(1);
+    assert(cfg->audio_hrtf == 0);
+    overlay_navigate(1);
+    cfg->audio_buffer_count = 8;
+    overlay_adjust_value(1);
+    assert(cfg->audio_buffer_count == 12);
     printf("  [PASS] overlay_adjust_value on Audio/Sys tab\n");
 
     // Switch to Network Tab: Row 0 loopback port offset

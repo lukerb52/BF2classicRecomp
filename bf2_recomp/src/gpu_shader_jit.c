@@ -520,7 +520,7 @@ static ID3D11VertexShader *compile_vsh_jit(ID3D11Device *device,
         ID3DBlob *code = NULL, *errors = NULL;
         HRESULT hr = D3DCompile(sb.data, sb.len, "vsh_jit.hlsl", NULL, NULL,
             "vs_jit_main", "vs_5_0",
-            D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3,
+            D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL1,
             0, &code, &errors);
         if (errors) {
             if (FAILED(hr))
@@ -967,7 +967,7 @@ static ID3D11PixelShader *compile_ps_jit(ID3D11Device *device, const PsJitKey *k
         ID3DBlob *code = NULL, *errors = NULL;
         HRESULT hr = D3DCompile(sb.data, sb.len, "ps_jit.hlsl", NULL, NULL,
             "ps_jit_main", "ps_5_0",
-            D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3,
+            D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL1,
             0, &code, &errors);
         if (errors) {
             if (FAILED(hr))

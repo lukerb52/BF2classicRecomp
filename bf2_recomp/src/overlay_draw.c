@@ -173,25 +173,33 @@ void overlay_batch_reserve(OverlayBatch *batch, uint32_t additional_quads)
     }
 }
 
-static inline void emit_quad(OverlayBatch *batch,
-                             float x0, float y0, float x1, float y1,
-                             float u0, float v0, float u1, float v1,
-                             uint32_t color)
+static inline void emit_quad_colors(OverlayBatch *batch,
+                                    float x0, float y0, float x1, float y1,
+                                    float u0, float v0, float u1, float v1,
+                                    uint32_t c00, uint32_t c10, uint32_t c01, uint32_t c11)
 {
     overlay_batch_reserve(batch, 1);
     OverlayVertex *v = &batch->vertices[batch->count];
 
     /* Triangle 1: (x0, y0), (x1, y0), (x0, y1) */
-    v[0].x = x0; v[0].y = y0; v[0].u = u0; v[0].v = v0; v[0].color = color;
-    v[1].x = x1; v[1].y = y0; v[1].u = u1; v[1].v = v0; v[1].color = color;
-    v[2].x = x0; v[2].y = y1; v[2].u = u0; v[2].v = v1; v[2].color = color;
+    v[0].x = x0; v[0].y = y0; v[0].u = u0; v[0].v = v0; v[0].color = c00;
+    v[1].x = x1; v[1].y = y0; v[1].u = u1; v[1].v = v0; v[1].color = c10;
+    v[2].x = x0; v[2].y = y1; v[2].u = u0; v[2].v = v1; v[2].color = c01;
 
     /* Triangle 2: (x1, y0), (x1, y1), (x0, y1) */
-    v[3].x = x1; v[3].y = y0; v[3].u = u1; v[3].v = v0; v[3].color = color;
-    v[4].x = x1; v[4].y = y1; v[4].u = u1; v[4].v = v1; v[4].color = color;
-    v[5].x = x0; v[5].y = y1; v[5].u = u0; v[5].v = v1; v[5].color = color;
+    v[3].x = x1; v[3].y = y0; v[3].u = u1; v[3].v = v0; v[3].color = c10;
+    v[4].x = x1; v[4].y = y1; v[4].u = u1; v[4].v = v1; v[4].color = c11;
+    v[5].x = x0; v[5].y = y1; v[5].u = u0; v[5].v = v1; v[5].color = c01;
 
     batch->count += 6;
+}
+
+static inline void emit_quad(OverlayBatch *batch,
+                             float x0, float y0, float x1, float y1,
+                             float u0, float v0, float u1, float v1,
+                             uint32_t color)
+{
+    emit_quad_colors(batch, x0, y0, x1, y1, u0, v0, u1, v1, color, color, color, color);
 }
 
 void overlay_draw_rect(OverlayBatch *batch, float x, float y, float w, float h, uint32_t color)
@@ -202,6 +210,20 @@ void overlay_draw_rect(OverlayBatch *batch, float x, float y, float w, float h, 
     emit_quad(batch, x, y, x + w, y + h, u, v, u, v, color);
 }
 
+void overlay_draw_rect_grad_v(OverlayBatch *batch, float x, float y, float w, float h, uint32_t top_col, uint32_t bot_col)
+{
+    float u = 1.0f / (float)ATLAS_W;
+    float v = 1.0f / (float)ATLAS_H;
+    emit_quad_colors(batch, x, y, x + w, y + h, u, v, u, v, top_col, top_col, bot_col, bot_col);
+}
+
+void overlay_draw_rect_grad_h(OverlayBatch *batch, float x, float y, float w, float h, uint32_t left_col, uint32_t right_col)
+{
+    float u = 1.0f / (float)ATLAS_W;
+    float v = 1.0f / (float)ATLAS_H;
+    emit_quad_colors(batch, x, y, x + w, y + h, u, v, u, v, left_col, right_col, left_col, right_col);
+}
+
 void overlay_draw_rect_outline(OverlayBatch *batch, float x, float y, float w, float h, float thickness, uint32_t color)
 {
     /* Top, Bottom, Left, Right borders */
@@ -209,6 +231,38 @@ void overlay_draw_rect_outline(OverlayBatch *batch, float x, float y, float w, f
     overlay_draw_rect(batch, x, y + h - thickness, w, thickness, color);
     overlay_draw_rect(batch, x, y + thickness, thickness, h - 2.0f * thickness, color);
     overlay_draw_rect(batch, x + w - thickness, y + thickness, thickness, h - 2.0f * thickness, color);
+}
+
+void overlay_draw_corner_brackets(OverlayBatch *batch, float x, float y, float w, float h, float arm, float thick, uint32_t color)
+{
+    /* Top-left */
+    overlay_draw_rect(batch, x, y, arm, thick, color);
+    overlay_draw_rect(batch, x, y, thick, arm, color);
+    /* Top-right */
+    overlay_draw_rect(batch, x + w - arm, y, arm, thick, color);
+    overlay_draw_rect(batch, x + w - thick, y, thick, arm, color);
+    /* Bottom-left */
+    overlay_draw_rect(batch, x, y + h - thick, arm, thick, color);
+    overlay_draw_rect(batch, x, y + h - arm, thick, arm, color);
+    /* Bottom-right */
+    overlay_draw_rect(batch, x + w - arm, y + h - thick, arm, thick, color);
+    overlay_draw_rect(batch, x + w - thick, y + h - arm, thick, arm, color);
+}
+
+float overlay_measure_text(float scale, const char *text)
+{
+    if (!text) return 0.0f;
+    float cw = (float)OVERLAY_FONT_CHAR_W * scale;
+    float cur = 0.0f, best = 0.0f;
+    while (*text) {
+        if (*text++ == '\n') {
+            if (cur > best) best = cur;
+            cur = 0.0f;
+        } else {
+            cur += cw;
+        }
+    }
+    return cur > best ? cur : best;
 }
 
 void overlay_draw_text(OverlayBatch *batch, float x, float y, float scale, const char *text, uint32_t color)
@@ -247,4 +301,61 @@ void overlay_draw_text(OverlayBatch *batch, float x, float y, float scale, const
         emit_quad(batch, cur_x, cur_y, cur_x + cw, cur_y + ch, u0, v0, u1, v1, color);
         cur_x += cw;
     }
+}
+
+void overlay_draw_text_shadow(OverlayBatch *batch, float x, float y, float scale, const char *text, uint32_t color, uint32_t shadow_color)
+{
+    float off = scale >= 1.0f ? 1.0f : scale;
+    overlay_draw_text(batch, x + off, y + off, scale, text, shadow_color);
+    overlay_draw_text(batch, x, y, scale, text, color);
+}
+
+void overlay_draw_toggle_pill(OverlayBatch *batch, float x, float y, float w, float h, bool on, uint32_t on_col, uint32_t off_col, uint32_t knob_col)
+{
+    uint32_t track = on ? on_col : off_col;
+    uint32_t rim = on ? OVERLAY_RGBA(224, 242, 254, 180) : OVERLAY_RGBA(100, 116, 139, 180);
+    overlay_draw_rect(batch, x, y, w, h, track);
+    overlay_draw_rect_outline(batch, x, y, w, h, 1.0f, rim);
+    float pad = 2.0f;
+    float knob_w = h - 2.0f * pad;
+    float knob_x = on ? (x + w - knob_w - pad) : (x + pad);
+    overlay_draw_rect(batch, knob_x, y + pad, knob_w, knob_w, knob_col);
+}
+
+void overlay_draw_sparkline(OverlayBatch *batch, float x, float y, float w, float h,
+                            const float *samples, int count, float min_v, float max_v, float ref_v,
+                            uint32_t bar_good, uint32_t bar_warn, uint32_t bar_bad, uint32_t ref_col)
+{
+    if (!batch || w <= 2.0f || h <= 2.0f) return;
+    if (max_v <= min_v) max_v = min_v + 1.0f;
+
+    /* Subtle dark chart background */
+    overlay_draw_rect(batch, x, y, w, h, OVERLAY_RGBA(5, 9, 16, 220));
+
+    /* Draw frame-time bars */
+    if (samples && count > 0) {
+        float slot_w = w / (float)count;
+        float bar_w = slot_w > 2.0f ? (slot_w - 1.0f) : slot_w;
+        float inv_span = 1.0f / (max_v - min_v);
+        for (int i = 0; i < count; i++) {
+            float val = samples[i];
+            if (val < min_v) val = min_v;
+            if (val > max_v) val = max_v;
+            float norm = (val - min_v) * inv_span;
+            float bh = norm * (h - 2.0f);
+            if (bh < 2.0f) bh = 2.0f;
+            uint32_t col = (val <= 18.0f) ? bar_good : ((val <= 28.0f) ? bar_warn : bar_bad);
+            float bx = x + (float)i * slot_w;
+            overlay_draw_rect(batch, bx, y + h - bh - 1.0f, bar_w, bh, col);
+        }
+    }
+
+    /* Reference line (e.g. 16.67 ms = 60 FPS) */
+    if (ref_v >= min_v && ref_v <= max_v) {
+        float rn = (ref_v - min_v) / (max_v - min_v);
+        float ry = y + h - rn * (h - 2.0f) - 1.0f;
+        overlay_draw_rect(batch, x, ry, w, 1.0f, ref_col);
+    }
+
+    overlay_draw_rect_outline(batch, x, y, w, h, 1.0f, OVERLAY_RGBA(51, 65, 85, 220));
 }

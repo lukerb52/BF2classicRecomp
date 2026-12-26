@@ -163,7 +163,8 @@ float4 pixel_main(RasterVertex v) : SV_TARGET
 [earlydepthstencil]
 void pixel_visibility(RasterVertex v)
 {
-    InterlockedAdd(visibility_counters[visibility_slot], 1);
+    if (visibility_counters[visibility_slot] < 16384u)
+        InterlockedAdd(visibility_counters[visibility_slot], 1u);
 }
 #endif
 

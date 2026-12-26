@@ -33,7 +33,7 @@
 #define XA2_BUF_SAMPLES_MIN     128
 #define XA2_BUF_SAMPLES_MAX     4096
 #define XA2_NUM_BUFS_MIN        2
-#define XA2_NUM_BUFS_MAX        8
+#define XA2_NUM_BUFS_MAX        16
 
 static int g_xa2_buf_samples = XA2_BUF_SAMPLES_DEFAULT;
 static int g_xa2_num_bufs    = XA2_NUM_BUFS_DEFAULT;

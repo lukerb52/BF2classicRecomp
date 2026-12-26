@@ -11,6 +11,16 @@ void mkb_apply_live_config(double sens, double sens_x, double sens_y, double dz,
 }
 void xbox_apu_set_volume(int percent) { (void)percent; }
 void xbox_apu_set_muted(int muted) { (void)muted; }
+static int s_test_hrtf = -1;
+static int s_test_occ = -1;
+void xbox_apu_set_hrtf(int enabled) { s_test_hrtf = enabled; }
+void gpu_world_set_occlusion_conservative(int enabled) { s_test_occ = enabled; }
+#ifdef _WIN32
+void xbox_FramebufferWindowApplyDisplay(int mode, int client_w, int client_h)
+{
+    (void)mode; (void)client_w; (void)client_h;
+}
+#endif
 
 int main(void)
 {
@@ -20,10 +30,14 @@ int main(void)
     OverlayConfig cfg;
     overlay_config_defaults(&cfg);
     assert(cfg.res_scale == 2);
+    assert(cfg.fullscreen == 0);
+    assert(cfg.window_width == 1280);
+    assert(cfg.window_height == 720);
     assert(strcmp(cfg.aspect, "16:9") == 0);
     assert(cfg.vsync == 0);
     assert(cfg.fps_limit == 0);
     assert(cfg.cas == 1);
+    assert(cfg.occlusion_fast == 0);
     assert(fabsf(cfg.mouse_sens - 1.0f) < 0.001f);
     assert(fabsf(cfg.mouse_sens_x - 1.0f) < 0.001f);
     assert(fabsf(cfg.mouse_sens_y - 1.0f) < 0.001f);
@@ -34,6 +48,8 @@ int main(void)
     assert(cfg.show_fps == 1);
     assert(cfg.audio_volume == 100);
     assert(cfg.audio_mute == 0);
+    assert(cfg.audio_hrtf == 1);
+    assert(cfg.audio_buffer_count == 8);
     assert(strcmp(cfg.player_name, "Trooper") == 0);
     assert(cfg.net_port_base == 0);
     printf("  [PASS] overlay_config_defaults\n");
@@ -41,10 +57,14 @@ int main(void)
     /* 2. Round-trip Save and Load */
     const char *test_ini = "test_overlay_config.ini";
     cfg.res_scale = 3;
+    cfg.fullscreen = 1;
+    cfg.window_width = 1600;
+    cfg.window_height = 900;
     snprintf(cfg.aspect, sizeof(cfg.aspect), "21:9");
     cfg.vsync = 1;
     cfg.fps_limit = 144;
     cfg.cas = 0;
+    cfg.occlusion_fast = 1;
     cfg.mouse_sens = 2.5f;
     cfg.mouse_sens_x = 1.25f;
     cfg.mouse_sens_y = 0.85f;
@@ -55,6 +75,8 @@ int main(void)
     cfg.show_fps = 0;
     cfg.audio_volume = 72;
     cfg.audio_mute = 1;
+    cfg.audio_hrtf = 0;
+    cfg.audio_buffer_count = 12;
     snprintf(cfg.player_name, sizeof(cfg.player_name), "CommanderCody");
     snprintf(cfg.session_name, sizeof(cfg.session_name), "Geonosis LAN");
     cfg.net_port_base = 2000;
@@ -68,10 +90,14 @@ int main(void)
     assert(loaded_ok);
 
     assert(loaded.res_scale == 3);
+    assert(loaded.fullscreen == 1);
+    assert(loaded.window_width == 1600);
+    assert(loaded.window_height == 900);
     assert(strcmp(loaded.aspect, "21:9") == 0);
     assert(loaded.vsync == 1);
     assert(loaded.fps_limit == 144);
     assert(loaded.cas == 0);
+    assert(loaded.occlusion_fast == 1);
     assert(fabsf(loaded.mouse_sens - 2.5f) < 0.01f);
     assert(fabsf(loaded.mouse_sens_x - 1.25f) < 0.01f);
     assert(fabsf(loaded.mouse_sens_y - 0.85f) < 0.01f);
@@ -82,6 +108,8 @@ int main(void)
     assert(loaded.show_fps == 0);
     assert(loaded.audio_volume == 72);
     assert(loaded.audio_mute == 1);
+    assert(loaded.audio_hrtf == 0);
+    assert(loaded.audio_buffer_count == 12);
     assert(strcmp(loaded.player_name, "CommanderCody") == 0);
     assert(strcmp(loaded.session_name, "Geonosis LAN") == 0);
     assert(loaded.net_port_base == 2000);
@@ -89,17 +117,25 @@ int main(void)
 
     /* 3. Clamping of extreme values */
     loaded.res_scale = 99;
+    loaded.fullscreen = 9;
+    loaded.window_width = 100;
+    loaded.window_height = 9999;
     loaded.mouse_sens = -10.0f;
     loaded.deadzone = 2.5f;
     loaded.mouse_full = 500;
     loaded.audio_volume = 999;
+    loaded.audio_buffer_count = 99;
     loaded.net_port_base = -500;
     overlay_config_clamp(&loaded);
     assert(loaded.res_scale == 4);
+    assert(loaded.fullscreen == 2);
+    assert(loaded.window_width == 320);
+    assert(loaded.window_height == 4320);
     assert(loaded.mouse_sens >= 0.1f);
     assert(loaded.deadzone <= 0.9f);
     assert(loaded.mouse_full == 128);
     assert(loaded.audio_volume == 100);
+    assert(loaded.audio_buffer_count == 16);
     assert(loaded.net_port_base == 0);
     printf("  [PASS] overlay_config_clamp\n");
 
@@ -113,6 +149,11 @@ int main(void)
     assert(env_vsync && strcmp(env_vsync, "1") == 0);
     const char *env_vol = getenv("RECOMP_AUDIO_VOLUME");
     assert(env_vol && strcmp(env_vol, "72") == 0);
+    const char *env_occ = getenv("RECOMP_OCCLUSION_MODE");
+    assert(env_occ && strcmp(env_occ, "conservative") == 0);
+    const char *env_hrtf = getenv("RECOMP_APU_HRTF");
+    assert(env_hrtf && strcmp(env_hrtf, "0") == 0);
+    assert(s_test_occ == 1 && s_test_hrtf == 0);
     const char *env_pname = getenv("RECOMP_PLAYER_NAME");
     assert(env_pname && strcmp(env_pname, "CommanderCody") == 0);
     printf("  [PASS] overlay_config_apply_to_runtime\n");

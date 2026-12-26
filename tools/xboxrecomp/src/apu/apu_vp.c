@@ -23,6 +23,22 @@
 #include "apu.h"
 #include "fpconv.h"
 
+static volatile int s_apu_hrtf_on = -1;
+
+void xbox_apu_set_hrtf(int enabled)
+{
+    s_apu_hrtf_on = enabled ? 1 : 0;
+}
+
+int xbox_apu_get_hrtf(void)
+{
+    if (s_apu_hrtf_on < 0) {
+        const char *e = getenv("RECOMP_APU_HRTF");
+        s_apu_hrtf_on = !(e && e[0] == '0');
+    }
+    return s_apu_hrtf_on;
+}
+
 /* #define DEBUG_MCPX */
 
 #ifdef DEBUG_MCPX
@@ -99,8 +115,21 @@ static float clampf(float v, float mn, float mx)
 
 static float attenuate(uint16_t vol)
 {
-    vol &= 0xFFF;
-    return (vol == 0xFFF) ? 0.0f : powf(10.0f, vol / (64.0f * -20.0f));
+    static float s_attenuate_lut[4096];
+    static int s_attenuate_ready = 0;
+    if (!s_attenuate_ready) {
+        for (int i = 0; i < 4095; i++) {
+            s_attenuate_lut[i] = powf(10.0f, (float)i / (64.0f * -20.0f));
+        }
+        s_attenuate_lut[4095] = 0.0f;
+        s_attenuate_ready = 1;
+    }
+    return s_attenuate_lut[vol & 0xFFF];
+}
+
+static inline uint32_t vreg_mask(const uint32_t *vregs, hwaddr offset, uint32_t mask)
+{
+    return (vregs[offset >> 2] & mask) >> ctz32(mask);
 }
 
 /* ============================================================
@@ -1219,14 +1248,22 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                            block_size);
                 } else {
                     linear_addr += ba;
-                    for (unsigned int word_index = 0;
-                         word_index < (9 * samples_per_block); word_index++) {
+                    if (((linear_addr & 0xFFFu) + (uint32_t)block_size) <= 4096u) {
                         hwaddr addr = get_data_ptr(d->regs[NV_PAPU_VPSGEADDR],
                                                    0xFFFFFFFF, linear_addr);
-                        memcpy(&adpcm_block[word_index],
+                        memcpy(adpcm_block,
                                mcpx_apu_adpcm_buffer_phys(addr, prefer_adpcm_image),
-                               sizeof(adpcm_block[word_index]));
-                        linear_addr += 4;
+                               block_size);
+                    } else {
+                        for (unsigned int word_index = 0;
+                             word_index < (9 * samples_per_block); word_index++) {
+                            hwaddr addr = get_data_ptr(d->regs[NV_PAPU_VPSGEADDR],
+                                                       0xFFFFFFFF, linear_addr);
+                            memcpy(&adpcm_block[word_index],
+                                   mcpx_apu_adpcm_buffer_phys(addr, prefer_adpcm_image),
+                                   sizeof(adpcm_block[word_index]));
+                            linear_addr += 4;
+                        }
                     }
                 }
                 adpcm_decode_block(adpcm_decoded, (uint8_t *)adpcm_block,
@@ -1421,12 +1458,14 @@ static void voice_process(MCPXAPUState *d,
                           uint16_t v, int voice_list)
 {
     assert(v < MCPX_HW_MAX_VOICES);
-    bool stereo = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
-                                 NV_PAVS_VOICE_CFG_FMT_STEREO) != 0;
+    const uint32_t *vregs = (const uint32_t *)mcpx_apu_phys(
+        d->regs[NV_PAPU_VPVADDR] + (hwaddr)v * NV_PAVS_SIZE);
+    bool stereo = vreg_mask(vregs, NV_PAVS_VOICE_CFG_FMT,
+                            NV_PAVS_VOICE_CFG_FMT_STEREO) != 0;
     unsigned int channels = stereo ? 2 : 1;
     unsigned int output_channels = channels;
-    bool paused = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
-                                 NV_PAVS_VOICE_PAR_STATE_PAUSED) != 0;
+    bool paused = vreg_mask(vregs, NV_PAVS_VOICE_PAR_STATE,
+                            NV_PAVS_VOICE_PAR_STATE_PAUSED) != 0;
 
     struct McpxApuDebugVoice *dbg = &g_dbg.vp.v[v];
     dbg->active = true;
@@ -1444,11 +1483,12 @@ static void voice_process(MCPXAPUState *d,
     if (ef_value < 0.0f) ef_value = 0.0f;
     if (ef_value > 1.0f) ef_value = 1.0f;
 
-    int16_t p = (int16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
-                                         NV_PAVS_VOICE_TAR_PITCH_LINK_PITCH);
-    int8_t ps = (int8_t)voice_get_mask(d, v, NV_PAVS_VOICE_CFG_ENV0,
-                                        NV_PAVS_VOICE_CFG_ENV0_EF_PITCHSCALE);
-    float rate = 1.0f / powf(2.0f, (p + ps * 32 * ef_value) / 4096.0f);
+    int16_t p = (int16_t)vreg_mask(vregs, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                                   NV_PAVS_VOICE_TAR_PITCH_LINK_PITCH);
+    int8_t ps = (int8_t)vreg_mask(vregs, NV_PAVS_VOICE_CFG_ENV0,
+                                  NV_PAVS_VOICE_CFG_ENV0_EF_PITCHSCALE);
+    float pitch_exp = (float)p + (float)ps * 32.0f * ef_value;
+    float rate = (pitch_exp == 0.0f) ? 1.0f : exp2f(-pitch_exp * (1.0f / 4096.0f));
     dbg->rate = rate;
 
     /* Step amplitude envelope */
@@ -1463,29 +1503,29 @@ static void voice_process(MCPXAPUState *d,
     float samples[NUM_SAMPLES_PER_FRAME][2];
     memset(samples, 0, sizeof(samples));
 
-    bool multipass = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
-                                    NV_PAVS_VOICE_CFG_FMT_MULTIPASS) != 0;
+    bool multipass = vreg_mask(vregs, NV_PAVS_VOICE_CFG_FMT,
+                               NV_PAVS_VOICE_CFG_FMT_MULTIPASS) != 0;
     dbg->multipass = multipass;
 
     if (multipass) {
         /* Read from multipass bin */
-        int mp_bin = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
-                                    NV_PAVS_VOICE_CFG_FMT_MULTIPASS_BIN);
+        int mp_bin = vreg_mask(vregs, NV_PAVS_VOICE_CFG_FMT,
+                               NV_PAVS_VOICE_CFG_FMT_MULTIPASS_BIN);
         dbg->multipass_bin = (uint8_t)mp_bin;
         for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
             samples[i][0] = mixbins[mp_bin][i];
             samples[i][1] = mixbins[mp_bin][i];
         }
-        bool clear_mix = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
-                                        NV_PAVS_VOICE_CFG_FMT_CLEAR_MIX) != 0;
+        bool clear_mix = vreg_mask(vregs, NV_PAVS_VOICE_CFG_FMT,
+                                   NV_PAVS_VOICE_CFG_FMT_CLEAR_MIX) != 0;
         if (clear_mix) {
             memset(&mixbins[mp_bin][0], 0, sizeof(mixbins[0]));
         }
     } else {
         int empty = 0;
         for (int sample_count = 0; sample_count < NUM_SAMPLES_PER_FRAME;) {
-            int active = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
-                                        NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
+            int active = vreg_mask(vregs, NV_PAVS_VOICE_PAR_STATE,
+                                   NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
             if (!active) return;
             int count = voice_resample(d, v, &samples[sample_count],
                                        NUM_SAMPLES_PER_FRAME - sample_count, rate);
@@ -1499,20 +1539,20 @@ static void voice_process(MCPXAPUState *d,
         }
     }
 
-    int active = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
-                                NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
+    int active = vreg_mask(vregs, NV_PAVS_VOICE_PAR_STATE,
+                           NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
     if (!active) return;
 
     /* Get volume bins */
     int bin[8];
-    bin[0] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V0BIN);
-    bin[1] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V1BIN);
-    bin[2] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V2BIN);
-    bin[3] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V3BIN);
-    bin[4] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V4BIN);
-    bin[5] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V5BIN);
-    bin[6] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT, NV_PAVS_VOICE_CFG_FMT_V6BIN);
-    bin[7] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT, NV_PAVS_VOICE_CFG_FMT_V7BIN);
+    bin[0] = vreg_mask(vregs, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V0BIN);
+    bin[1] = vreg_mask(vregs, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V1BIN);
+    bin[2] = vreg_mask(vregs, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V2BIN);
+    bin[3] = vreg_mask(vregs, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V3BIN);
+    bin[4] = vreg_mask(vregs, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V4BIN);
+    bin[5] = vreg_mask(vregs, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V5BIN);
+    bin[6] = vreg_mask(vregs, NV_PAVS_VOICE_CFG_FMT, NV_PAVS_VOICE_CFG_FMT_V6BIN);
+    bin[7] = vreg_mask(vregs, NV_PAVS_VOICE_CFG_FMT, NV_PAVS_VOICE_CFG_FMT_V7BIN);
 
     if (v < MCPX_HW_MAX_3D_VOICES) {
         bin[0] = d->vp.hrtf_submix[0];
@@ -1522,18 +1562,18 @@ static void voice_process(MCPXAPUState *d,
     }
 
     uint16_t vol[8];
-    vol[0] = (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLA, NV_PAVS_VOICE_TAR_VOLA_VOLUME0);
-    vol[1] = (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLA, NV_PAVS_VOICE_TAR_VOLA_VOLUME1);
-    vol[2] = (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLB, NV_PAVS_VOICE_TAR_VOLB_VOLUME2);
-    vol[3] = (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLB, NV_PAVS_VOICE_TAR_VOLB_VOLUME3);
-    vol[4] = (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLC, NV_PAVS_VOICE_TAR_VOLC_VOLUME4);
-    vol[5] = (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLC, NV_PAVS_VOICE_TAR_VOLC_VOLUME5);
-    vol[6] = (uint16_t)(voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLC, NV_PAVS_VOICE_TAR_VOLC_VOLUME6_B11_8) << 8);
-    vol[6] |= (uint16_t)(voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLB, NV_PAVS_VOICE_TAR_VOLB_VOLUME6_B7_4) << 4);
-    vol[6] |= (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLA, NV_PAVS_VOICE_TAR_VOLA_VOLUME6_B3_0);
-    vol[7] = (uint16_t)(voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLC, NV_PAVS_VOICE_TAR_VOLC_VOLUME7_B11_8) << 8);
-    vol[7] |= (uint16_t)(voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLB, NV_PAVS_VOICE_TAR_VOLB_VOLUME7_B7_4) << 4);
-    vol[7] |= (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLA, NV_PAVS_VOICE_TAR_VOLA_VOLUME7_B3_0);
+    vol[0] = (uint16_t)vreg_mask(vregs, NV_PAVS_VOICE_TAR_VOLA, NV_PAVS_VOICE_TAR_VOLA_VOLUME0);
+    vol[1] = (uint16_t)vreg_mask(vregs, NV_PAVS_VOICE_TAR_VOLA, NV_PAVS_VOICE_TAR_VOLA_VOLUME1);
+    vol[2] = (uint16_t)vreg_mask(vregs, NV_PAVS_VOICE_TAR_VOLB, NV_PAVS_VOICE_TAR_VOLB_VOLUME2);
+    vol[3] = (uint16_t)vreg_mask(vregs, NV_PAVS_VOICE_TAR_VOLB, NV_PAVS_VOICE_TAR_VOLB_VOLUME3);
+    vol[4] = (uint16_t)vreg_mask(vregs, NV_PAVS_VOICE_TAR_VOLC, NV_PAVS_VOICE_TAR_VOLC_VOLUME4);
+    vol[5] = (uint16_t)vreg_mask(vregs, NV_PAVS_VOICE_TAR_VOLC, NV_PAVS_VOICE_TAR_VOLC_VOLUME5);
+    vol[6] = (uint16_t)(vreg_mask(vregs, NV_PAVS_VOICE_TAR_VOLC, NV_PAVS_VOICE_TAR_VOLC_VOLUME6_B11_8) << 8);
+    vol[6] |= (uint16_t)(vreg_mask(vregs, NV_PAVS_VOICE_TAR_VOLB, NV_PAVS_VOICE_TAR_VOLB_VOLUME6_B7_4) << 4);
+    vol[6] |= (uint16_t)vreg_mask(vregs, NV_PAVS_VOICE_TAR_VOLA, NV_PAVS_VOICE_TAR_VOLA_VOLUME6_B3_0);
+    vol[7] = (uint16_t)(vreg_mask(vregs, NV_PAVS_VOICE_TAR_VOLC, NV_PAVS_VOICE_TAR_VOLC_VOLUME7_B11_8) << 8);
+    vol[7] |= (uint16_t)(vreg_mask(vregs, NV_PAVS_VOICE_TAR_VOLB, NV_PAVS_VOICE_TAR_VOLB_VOLUME7_B7_4) << 4);
+    vol[7] |= (uint16_t)vreg_mask(vregs, NV_PAVS_VOICE_TAR_VOLA, NV_PAVS_VOICE_TAR_VOLA_VOLUME7_B3_0);
 
     for (int i = 0; i < 8; i++) {
         dbg->bin[i] = (uint8_t)bin[i];
@@ -1549,8 +1589,8 @@ static void voice_process(MCPXAPUState *d,
     if (voice_should_mute(v)) return;
 
     /* Low-pass filter */
-    int fmode = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_MISC,
-                               NV_PAVS_VOICE_CFG_MISC_FMODE);
+    int fmode = vreg_mask(vregs, NV_PAVS_VOICE_CFG_MISC,
+                          NV_PAVS_VOICE_CFG_MISC_FMODE);
     bool lpf = false;
     if (v < MCPX_HW_MAX_3D_VOICES) {
         lpf = (fmode == 1);
@@ -1559,12 +1599,12 @@ static void voice_process(MCPXAPUState *d,
     }
     if (lpf) {
         for (int ch = 0; ch < 2; ch++) {
-            int16_t fc = (int16_t)voice_get_mask(
-                d, v, NV_PAVS_VOICE_TAR_FCA + (ch % channels) * 4,
+            int16_t fc = (int16_t)vreg_mask(
+                vregs, NV_PAVS_VOICE_TAR_FCA + (ch % channels) * 4,
                 NV_PAVS_VOICE_TAR_FCA_FC0);
             float fc_f = clampf(powf(2, fc / 4096.0f), 0.003906f, 1.0f);
-            uint16_t q = (uint16_t)voice_get_mask(
-                d, v, NV_PAVS_VOICE_TAR_FCA + (ch % channels) * 4,
+            uint16_t q = (uint16_t)vreg_mask(
+                vregs, NV_PAVS_VOICE_TAR_FCA + (ch % channels) * 4,
                 NV_PAVS_VOICE_TAR_FCA_FC1);
             float q_f = clampf(q / (1.0f * 0x8000), 0.079407f, 1.0f);
             sv_filter *filter = &d->vp.filters[v].svf[ch];
@@ -1578,15 +1618,10 @@ static void voice_process(MCPXAPUState *d,
 
     /* HRTF processing for 3D voices. RECOMP_APU_HRTF=0 turns it off: it is
      * on by default (xemu's), and so far checked on one title. */
-    static int hrtf_on = -1;
-    if (hrtf_on < 0) {
-        const char *e = getenv("RECOMP_APU_HRTF");
-        hrtf_on = !(e && e[0] == '0');
-    }
-    if (v < MCPX_HW_MAX_3D_VOICES && g_config.audio.hrtf && hrtf_on) {
+    if (v < MCPX_HW_MAX_3D_VOICES && g_config.audio.hrtf && xbox_apu_get_hrtf()) {
         uint16_t hrtf_handle =
-            (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_CFG_HRTF_TARGET,
-                                     NV_PAVS_VOICE_CFG_HRTF_TARGET_HANDLE);
+            (uint16_t)vreg_mask(vregs, NV_PAVS_VOICE_CFG_HRTF_TARGET,
+                                NV_PAVS_VOICE_CFG_HRTF_TARGET_HANDLE);
         if (hrtf_handle != HRTF_NULL_HANDLE) {
             hrtf_filter_process(&d->vp.filters[v].hrtf, samples, samples);
             output_channels = 2;
@@ -1610,6 +1645,10 @@ static void voice_process(MCPXAPUState *d,
          * frame rate. Ramp from the gain the last frame ended on. */
         MCPXAPUVoiceFilter *f = &d->vp.filters[v];
         float g0 = f->gain_valid ? f->gain_prev[b] : g;
+        if (g == 0.0f && g0 == 0.0f) {
+            f->gain_prev[b] = 0.0f;
+            continue;
+        }
         float step = (g - g0) / NUM_SAMPLES_PER_FRAME;
         f->gain_prev[b] = g;
         /* In NVIDIA MCPX / XDK DirectSound, 3D voices route to hrtf_submix[0..3]

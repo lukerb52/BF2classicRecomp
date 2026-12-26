@@ -57,6 +57,11 @@ endif()
 if(MSVC)
     target_compile_options(xbox_kernel PRIVATE /W4 /WX- /O2 /GS- /Gy)
     target_compile_definitions(xbox_kernel PRIVATE _CRT_SECURE_NO_WARNINGS)
+    set_source_files_properties(
+        nv2a_pb_exec.c
+        nv2a_vsh_interp.c
+        PROPERTIES COMPILE_OPTIONS /arch:AVX2
+    )
 else()
     target_compile_options(xbox_kernel PRIVATE -Wall -Wextra -Wno-unused-parameter -O2)
 endif()
