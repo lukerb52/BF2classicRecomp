@@ -25,7 +25,7 @@ DISC_FILES = ("default.xbe", "dashupdate.xbe", "downloader.xbe", "update.xbe")
 DISC_DIRECTORIES = ("Data", "media")
 RUNTIME = "swbf2_recomp.exe"
 XBE_SIZE = 5132288
-APP_VERSION = "v0.1.1"
+APP_VERSION = "v0.1.2"
 
 # Matching Star Wars Tactical Holo-HUD Palette
 BG_ROOT = "#070B12"
@@ -492,7 +492,7 @@ def recommend_settings(hw):
             "occlusion_mode": "exact",
             "pipelined_query": 1,
             "vsync": 0,
-            "fps_limit": 60,
+            "fps_limit": 0,
             "show_fps": 1,
             "audio_buffer_count": 12,
             "audio_hrtf": 1,
@@ -500,7 +500,7 @@ def recommend_settings(hw):
     elif is_low_bw_mobile or vram <= 2048 or (cores <= 2 and threads <= 4 and vram <= 2048):
         tier = "PERFORMANCE"
         label = "Performance HD (60 FPS)"
-        reason = "Sharp 1280x960 HD, 16x AF, and exact occlusion tuned for 60 FPS on 2 GB / mobile dGPUs. True 1920x1080 FHD (3x) is selectable above."
+        reason = "Sharp 1280x720 HD (16:9), 16x AF, and exact occlusion tuned for smooth 60 FPS on 2 GB / mobile dGPUs. True 1920x1080 FHD (3x) is selectable above."
         win_w, win_h = _pick_window_size(1280, 720, screen_w, screen_h)
         settings = {
             "res_scale": 2,
@@ -513,7 +513,7 @@ def recommend_settings(hw):
             "occlusion_mode": "exact",
             "pipelined_query": 1,
             "vsync": 0,
-            "fps_limit": 60,
+            "fps_limit": 0,
             "show_fps": 1,
             "audio_buffer_count": 12,
             "audio_hrtf": 1,
@@ -521,7 +521,7 @@ def recommend_settings(hw):
     elif vram < 6144:
         tier = "BALANCED"
         label = "Balanced (HD 2x)"
-        reason = "Sharp 1280x960 HD internal rendering with 16x AF and exact GPU occlusion."
+        reason = "Sharp 1280x720 HD (16:9) internal rendering with 16x AF and exact GPU occlusion."
         win_w, win_h = _pick_window_size(1280, 720, screen_w, screen_h)
         settings = {
             "res_scale": 2,
@@ -534,7 +534,7 @@ def recommend_settings(hw):
             "occlusion_mode": "exact",
             "pipelined_query": 1,
             "vsync": 0,
-            "fps_limit": 60,
+            "fps_limit": 0,
             "show_fps": 1,
             "audio_buffer_count": 8,
             "audio_hrtf": 1,
@@ -562,8 +562,8 @@ def recommend_settings(hw):
         }
     else:
         tier = "ULTRA"
-        label = "Ultra (4K 4x)"
-        reason = "Maximum 2560x1920 4K internal fidelity for flagship GPUs."
+        label = "Ultra (1440p QHD / 4x)"
+        reason = "Maximum 2560x1440 QHD (16:9) / 2560x1920 (4:3) fidelity for flagship GPUs."
         win_w, win_h = _pick_window_size(1920, 1080, screen_w, screen_h)
         settings = {
             "res_scale": 4,
@@ -896,7 +896,7 @@ def player_setup(install, quick_launch=False):
     grid.columnconfigure(1, weight=1)
     grid.columnconfigure(3, weight=1)
 
-    res_choices = ["1x (640x480)", "2x (1280x960 HD)", "3x (1920x1080 FHD)", "4x (2560x1920 4K)"]
+    res_choices = ["1x (640x480)", "2x (1280x720 HD)", "3x (1920x1080 FHD)", "4x (2560x1440 QHD)"]
     mode_choices = [DISPLAY_MODE_LABELS[0], DISPLAY_MODE_LABELS[1], DISPLAY_MODE_LABELS[2]]
     win_choices = [f"{w}x{h}" for (w, h) in WINDOW_SIZE_PRESETS]
     occ_choices = ["Fast (60 FPS)", "Exact (GPU)"]
