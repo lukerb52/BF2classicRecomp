@@ -16314,7 +16314,7 @@ loc_001229DF: ;
     _fa = (uint32_t)(LO8(ecx)) & 0xFFu; _fb = (uint32_t)(0) & 0xFFu;
     _fas = (int32_t)(int8_t)(_fa); _fbs = (int32_t)(int8_t)(_fb); /* cmp LO8(ecx), 0 (8-bit) */
     _cf = 0; /* nothing borrows from zero */
-    if (CMP_EQ(_fa, _fb)) goto loc_00122A35; /* je: equal / zero */
+    if (CMP_EQ(_fa, _fb) && MEM8(esp + 0x16) == 0 /* PC mouse: keep [-16,+16] range in vehicles/turrets too */) goto loc_00122A35; /* je: equal / zero */
 
 loc_001229E7: ;
     xmm0 = XMM_SCALAR(MEMF(0x497D10)); /* movss */
@@ -16545,7 +16545,7 @@ loc_00122BD4: ;
     _fa = RECOMP_FCMP_CC(RECOMP_FCMP(fp_top(), fp_st1())) >> 8; fp_pop(); /* fcompi */
     _cf = _fa & 1u;
     fp_pop(); /* fstp st(0) */
-    if (((_fa & 1u) || (_fa & 0x40u)) /* fcompi */) goto loc_00122C26; /* jbe: below or equal (unsigned <=) */
+    if (((_fa & 1u) || (_fa & 0x40u)) || MEM8(esp + 0x16) != 0 /* PC mouse: bypass 1.0 unit-circle clamp */) goto loc_00122C26; /* jbe: below or equal (unsigned <=) */
 
 loc_00122C0C: ;
     xmm0 = xmm3; /* movaps */

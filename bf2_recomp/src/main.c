@@ -59,6 +59,7 @@
 #include "host_profile.h"
 #endif
 #include "ohci.h"
+#include "mkb_input.h"
 #include "cmdline_parser.h"
 #include "game_setup.h"
 #include "xnet_hle.h"
@@ -360,6 +361,9 @@ static void load_recomp_ini(void)
     if (!f)
         return;
 
+    int boot_binds[MKB_ACT_COUNT];
+    mkb_bindings_defaults(boot_binds);
+
     char line[1024];
     while (fgets(line, sizeof line, f)) {
         char *p = line;
@@ -421,9 +425,48 @@ static void load_recomp_ini(void)
             else if (!_stricmp(k, "connect_ip")) set_env_if_unset("RECOMP_CONNECT_IP", v);
             else if (!_stricmp(k, "connect_port")) set_env_if_unset("RECOMP_CONNECT_PORT", v);
             else if (!_strnicmp(k, "RECOMP_", 7)) set_env_if_unset(k, v);
+            else {
+                for (int bi = 0; bi < MKB_ACT_COUNT; bi++) {
+                    if (!_stricmp(k, mkb_bind_ini_key((MkbAction)bi))) {
+                        int code = mkb_bind_code_from_name(v);
+                        if (code > 0)
+                            boot_binds[bi] = code;
+                        break;
+                    }
+                }
+            }
         }
     }
     fclose(f);
+    mkb_apply_bindings(boot_binds);
+}
+
+static int bf2_is_in_menu(void)
+{
+    if (!g_xbox_mem_offset)
+        return 1;
+    const uint8_t *base = (const uint8_t *)g_xbox_mem_offset;
+
+    /* Shell active flag (ScriptCB_IsInShell) */
+    if (base[0x4EBF5Cu] != 0)
+        return 1;
+
+    /* Game mode == in-mission (0x8FF60339u) and pause flag (0x52FDF4) */
+    uint32_t mode = 0;
+    memcpy(&mode, base + 0xB73100u, sizeof(mode));
+    if (mode != 0x8FF60339u)
+        return 1;
+    if (base[0x52FDF4u] != 0)
+        return 1;
+
+    /* Check viewport 0 active IFScreen slots (+0x34, +0x74, +0xB4) */
+    uint32_t vp = 0;
+    memcpy(&vp, base + 0x4AA9F0u, sizeof(vp));
+    if (vp >= 0x00010000u && vp < 0x03FFF000u) {
+        if (base[vp + 0x34u] != 0 || base[vp + 0x74u] != 0 || base[vp + 0xB4u] != 0)
+            return 1;
+    }
+    return 0;
 }
 
 static void configure_runtime(void)
@@ -517,6 +560,8 @@ static void configure_runtime(void)
     set_env_if_unset("RECOMP_DEFER_SEGMENT_QUERY_FLUSH", "1");
     set_env_if_unset("RECOMP_DEFER_SEMAPHORE_QUERY_FLUSH", "1");
     set_env_if_unset("RECOMP_MKB", "1");
+    mkb_set_menu_query(bf2_is_in_menu);
+    mkb_set_direct_aim(1);
     set_env_if_unset("RECOMP_ASPECT", "16:9");
     set_env_if_unset("RECOMP_RES_SCALE", "2");
     set_env_if_unset("RECOMP_SHADER_CACHE", "1");

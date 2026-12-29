@@ -359,3 +359,63 @@ void overlay_draw_sparkline(OverlayBatch *batch, float x, float y, float w, floa
 
     overlay_draw_rect_outline(batch, x, y, w, h, 1.0f, OVERLAY_RGBA(51, 65, 85, 220));
 }
+
+void overlay_draw_tri(OverlayBatch *batch, float x0, float y0, float x1, float y1, float x2, float y2,
+                      uint32_t c0, uint32_t c1, uint32_t c2)
+{
+    if (!batch) return;
+    float u = 1.0f / (float)ATLAS_W;
+    float v = 1.0f / (float)ATLAS_H;
+    overlay_batch_reserve(batch, 1);
+    OverlayVertex *vt = &batch->vertices[batch->count];
+    vt[0].x = x0; vt[0].y = y0; vt[0].u = u; vt[0].v = v; vt[0].color = c0;
+    vt[1].x = x1; vt[1].y = y1; vt[1].u = u; vt[1].v = v; vt[1].color = c1;
+    vt[2].x = x2; vt[2].y = y2; vt[2].u = u; vt[2].v = v; vt[2].color = c2;
+    batch->count += 3;
+}
+
+void overlay_draw_cursor(OverlayBatch *batch, float x, float y, bool pressed, bool overlay_active)
+{
+    if (!batch) return;
+    float s = pressed ? 0.92f : 1.0f;
+
+    /* Crisp Battlefront II Tactical Holo-HUD split-blade pointer; tip hotspot = (x, y) */
+    uint32_t shadow  = OVERLAY_RGBA(0, 0, 0, 155);
+    uint32_t outline = OVERLAY_RGBA(6, 12, 24, 245);
+    uint32_t core_l  = pressed ? OVERLAY_RGBA(255, 255, 255, 255)
+                               : (overlay_active ? OVERLAY_RGBA(224, 242, 254, 255)
+                                                 : OVERLAY_RGBA(241, 245, 249, 255));
+    uint32_t core_r  = pressed ? OVERLAY_RGBA(125, 211, 252, 255)
+                               : OVERLAY_RGBA(56, 189, 248, 255);
+    uint32_t tip_col = OVERLAY_RGBA(255, 255, 255, 255);
+    uint32_t glow    = pressed ? OVERLAY_RGBA(255, 255, 255, 220)
+                               : OVERLAY_RGBA(56, 189, 248, 200);
+
+    float tx = x, ty = y;
+    float lx = x + 0.0f * s,  ly = y + 20.0f * s;   /* lower-left barb */
+    float mx = x + 6.5f * s,  my = y + 14.5f * s;   /* inner notch     */
+    float rx = x + 15.0f * s, ry = y + 13.5f * s;   /* outer-right wing */
+
+    /* Drop shadow */
+    overlay_draw_tri(batch, tx + 2.0f, ty + 2.0f, rx + 2.0f, ry + 2.0f, mx + 2.0f, my + 2.0f,
+                     shadow, shadow, shadow);
+    overlay_draw_tri(batch, tx + 2.0f, ty + 2.0f, mx + 2.0f, my + 2.0f, lx + 2.0f, ly + 2.0f,
+                     shadow, shadow, shadow);
+
+    /* High-contrast dark outline shell */
+    overlay_draw_tri(batch, tx - 1.0f, ty - 1.2f, rx + 2.2f, ry + 0.5f, mx + 0.2f, my + 1.5f,
+                     outline, outline, outline);
+    overlay_draw_tri(batch, tx - 1.0f, ty - 1.2f, mx + 0.2f, my + 1.5f, lx - 1.2f, ly + 2.0f,
+                     outline, outline, outline);
+
+    /* Split-blade holo fill: bright ice-white left bevel, holo-cyan right bevel */
+    overlay_draw_tri(batch, tx, ty, rx, ry, mx, my, tip_col, core_r, core_r);
+    overlay_draw_tri(batch, tx, ty, mx, my, lx, ly, tip_col, core_l, core_l);
+
+    /* Center spine highlight / precision tip pip */
+    overlay_draw_rect(batch, tx - 0.5f, ty - 0.5f, 2.0f, 2.0f, glow);
+    if (pressed) {
+        overlay_draw_rect(batch, tx - 2.0f, ty - 2.0f, 5.0f, 1.0f, glow);
+        overlay_draw_rect(batch, tx - 2.0f, ty - 2.0f, 1.0f, 5.0f, glow);
+    }
+}

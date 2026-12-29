@@ -94,10 +94,12 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
         g_controller_connected[dwPort] = FALSE;
         if (dwPort == 0) {
             /* Keyboard and mouse stand in for an absent pad, so the game is
-             * playable with no controller plugged in. */
-            int kb;
+             * playable with no controller plugged in. Skip legacy keyboard.c
+             * when MKB is active so conflicting bindings never collide. */
+            int kb = 0;
             memset(pState, 0, sizeof *pState);
-            kb = xbox_InputKeyboardPoll(pState);
+            if (!mkb_is_active())
+                kb = xbox_InputKeyboardPoll(pState);
             if (mkb_merge(dwPort, pState))
                 g_controller_connected[dwPort] = TRUE;
             if (overlay_is_open()) {
@@ -136,13 +138,11 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
     pState->Gamepad.sThumbRX = xi_state.Gamepad.sThumbRX;
     pState->Gamepad.sThumbRY = xi_state.Gamepad.sThumbRY;
 
-    if (dwPort == 0)
-        keyboard_merge(pState);
-
-    /* Mouse+keyboard merges on top of a real pad too: the mouse owns the
-     * aim stick while it is moving, WASD owns movement while held. */
-    if (dwPort == 0)
+    if (dwPort == 0) {
+        if (!mkb_is_active())
+            keyboard_merge(pState);
         mkb_merge(dwPort, pState);
+    }
 
     /* When overlay is active, mute all gamepad and keyboard gameplay inputs */
     if (overlay_is_open()) {
@@ -319,9 +319,10 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
     if (!c) {
         SDL_UnlockJoysticks();
         if (dwPort == 0) {
-            int kb;
+            int kb = 0;
             memset(pState, 0, sizeof *pState);
-            kb = xbox_InputKeyboardPoll(pState);
+            if (!mkb_is_active())
+                kb = xbox_InputKeyboardPoll(pState);
             if (mkb_merge(dwPort, pState))
                 g_controller_connected[dwPort] = TRUE;
             if (overlay_is_open()) {
@@ -378,7 +379,8 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
     SDL_UnlockJoysticks();
 
     if (dwPort == 0) {
-        keyboard_merge(pState);
+        if (!mkb_is_active())
+            keyboard_merge(pState);
         mkb_merge(dwPort, pState);
     }
 

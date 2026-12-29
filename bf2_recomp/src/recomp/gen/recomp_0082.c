@@ -2179,6 +2179,7 @@ loc_00429C31: ;
  * CC: cdecl, 1 params, returns int_or_void
  * Frame: fpo_leaf
  */
+extern void xbox_GuestSpinPause(unsigned iter);
 void sub_00429C40(void)
 {
     uint32_t ebp = 0;
@@ -2424,6 +2425,7 @@ loc_00429D69: ;
     _cf = (int)((uint32_t)(eax) < (uint32_t)(edi));
     eax = eax - edi;
     _fa = (uint32_t)(eax) & 0xFFFFFFFFu; _fas = (int32_t)(int32_t)(_fa); /* sub result */
+    unsigned _wait_spin = 0;
 
 loc_00429D73: ;
     ecx = MEM32(edx);
@@ -2435,7 +2437,7 @@ loc_00429D73: ;
     _fa = (uint32_t)(eax) & 0xFFFFFFFFu; _fb = (uint32_t)(edi) & 0xFFFFFFFFu;
     _fas = (int32_t)(int32_t)(_fa); _fbs = (int32_t)(int32_t)(_fb); /* cmp eax, edi (32-bit) */
     _cf = (int)(_fa < _fb);
-    if (CMP_B(_fa, _fb)) goto loc_00429D73; /* jb: below (unsigned <) */
+    if (CMP_B(_fa, _fb)) { xbox_GuestSpinPause(++_wait_spin); goto loc_00429D73; } /* jb: below (unsigned <) */
 
 loc_00429D7D: ;
     POP32(esp, ebx);

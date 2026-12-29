@@ -2,6 +2,8 @@
 #define OVERLAY_CONFIG_H
 
 #include <stdbool.h>
+#include <stddef.h>
+#include "mkb_binds.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -32,7 +34,11 @@ typedef struct {
     char  player_name[32];  /* Network profile callsign */
     char  session_name[32]; /* Hosted LAN/System Link match title */
     int   net_port_base;    /* 0 .. 30000 (multi-instance loopback offset) */
+    int   binds[MKB_ACT_COUNT]; /* Customizable gameplay key/mouse binds */
 } OverlayConfig;
+
+/* Resolves the canonical bf2_recomp.ini path (matches main.c boot loader). */
+void overlay_config_default_path(char *out, size_t cap);
 
 /* Initializes cfg with standard recompilation defaults */
 void overlay_config_defaults(OverlayConfig *cfg);

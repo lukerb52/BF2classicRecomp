@@ -30,6 +30,7 @@ bool overlay_init(ID3D11Device *device, ID3D11DeviceContext *context)
 }
 bool overlay_is_open(void) { return false; }
 bool overlay_hud_visible(void) { return false; }
+bool overlay_cursor_visible(void) { return false; }
 void overlay_render(ID3D11RenderTargetView *target, uint32_t width, uint32_t height)
 {
     (void)target;
@@ -165,6 +166,166 @@ static int check_vertex_program(void)
     float z = depth[84 * NV2A_WORLD_WIDTH + 84];
     printf("indexed vertex program: %08X z=%.1f, expected FF0000FF z=500.0\n", pixel, z);
     return pixel == 0xFF0000FF && z == 500.0f;
+}
+
+static int test_depth_as_texture_fog(void)
+{
+    static uint32_t sky_host[PIXELS];
+    static uint8_t zero_depth_tex[PIXELS * 4];
+    const uint32_t zeta_va = 0x803B0000u;
+    const uint32_t sky_argb = 0xFFFF0000u;
+    const uint32_t bg_argb = 0xFF204060u;
+    const uint32_t near_argb = 0xFF00FF00u;
+    const uint32_t mid_argb = 0xFF0000FFu;
+    Nv2aCombiner raw_solid = {.final0 = 4, .final1 = 0x1400};
+    Nv2aCombiner raw_fog = {
+        .color_icw = {0xC9C1C820u, 0xDCD1EDC1u, 0x00000000u},
+        .alpha_icw = {0x29301010u, 0xD930B230u, 0xD030CD30u},
+        .color_ocw = {0x000020DCu, 0x00020D00u, 0x00000000u},
+        .alpha_ocw = {0x000000C0u, 0x00000C00u, 0x00024C00u},
+        .factor0 = {0xFE001000u, 0xE20E0E0Eu, 0x00000000u},
+        .factor1 = {0x00000000u, 0xFE001000u, 0x00000000u},
+        .final0 = 0x300C0000u,
+        .final1 = 0x00003C80u,
+        .control = 0x00011103u,
+        .stage_program = 0x00021u,
+    };
+    Nv2aCombiner raw_t1 = {
+        .final0 = 0x00000009u, /* D = t1 (reg 9) */
+        .final1 = 0x00001980u, /* G = t1.a */
+        .control = 0x00011101u,
+        .stage_program = 0x00020u, /* stage 1 PROJECT2D */
+    };
+    Nv2aCombinerProgram prog_solid, prog_fog, prog_t1;
+    Nv2aRenderState state = {
+        .color_mask = 0x01010101u,
+        .depth_test_enable = 1,
+        .depth_write = 1,
+        .depth_func = 0x203u, /* LEQUAL */
+        .zeta_va = zeta_va,
+    };
+    Nv2aWorldDraw draw = {
+        .vertices = vertices,
+        .vertex_count = 6,
+        .program = &prog_solid,
+        .state = &state,
+        .color = color,
+        .depth = depth,
+        .stencil = stencil,
+        .depth_stride = NV2A_WORLD_WIDTH,
+    };
+    nv2a_rc_prepare(&prog_solid, &raw_solid);
+    nv2a_rc_prepare(&prog_fog, &raw_fog);
+    nv2a_rc_prepare(&prog_t1, &raw_t1);
+
+    memset(zero_depth_tex, 0, sizeof zero_depth_tex);
+    for (unsigned i = 0; i < PIXELS; i++) {
+        sky_host[i] = sky_argb;
+        depth[i] = 16777215.0f;
+        stencil[i] = 0x5Au;
+    }
+
+    if (!backend->clear_color(sky_host, sky_argb, 0x01010101u, 0, 0))
+        return 0;
+    if (!backend->clear_color(color, bg_argb, 0x01010101u, 0, 0))
+        return 0;
+    backend->clear_depth(depth, 3, 16777215.0f, 0x5Au);
+
+    /* Helper lambda-style rects covering left/mid/right thirds */
+    static const float rects[2][4] = {
+        {0.0f, 0.0f, 200.0f, 480.0f},   /* left: z=16730500 (w=30m) */
+        {220.0f, 0.0f, 420.0f, 480.0f}, /* mid:  z=16776900 (w=175m) */
+    };
+    const float rect_z[2] = {16730500.0f, 16776900.0f};
+    const uint32_t rect_c[2] = {near_argb, mid_argb};
+    for (unsigned r = 0; r < 2; r++) {
+        float x0 = rects[r][0], y0 = rects[r][1], x1 = rects[r][2], y1 = rects[r][3];
+        const float px[6] = {x0, x1, x0, x0, x1, x1};
+        const float py[6] = {y0, y0, y1, y1, y0, y1};
+        for (unsigned i = 0; i < 6; i++) {
+            memset(&vertices[i], 0, sizeof vertices[i]);
+            vertices[i].pos[0] = px[i];
+            vertices[i].pos[1] = py[i];
+            vertices[i].pos[2] = rect_z[r];
+            vertices[i].pos[3] = 1.0f;
+            nv2a_rc_unpack(rect_c[r], vertices[i].diffuse);
+        }
+        if (!backend->draw(&draw))
+            return 0;
+    }
+
+    /* Fullscreen depth-fog pass at z=16712200 (w=22.5m), blending sky_host using t1 = zeta_va (0x3F). */
+    draw.program = &prog_fog;
+    state.depth_test_enable = 1;
+    state.depth_write = 0;
+    state.depth_func = 0x203u;
+    state.blend_enable = 1;
+    state.blend_src = 0x302u; /* SRC_ALPHA */
+    state.blend_dst = 0x303u; /* INV_SRC_ALPHA */
+    state.blend_eq = 0x8006u;
+    draw.texture[0] = (Nv2aWorldTexture){
+        .desc = {.offset = 0x80608000u, .width = NV2A_WORLD_WIDTH, .height = NV2A_WORLD_HEIGHT,
+                 .pitch = NV2A_WORLD_WIDTH * 4, .color = 0x12u, .addr_u = 3, .addr_v = 3},
+        .bytes = (const uint8_t *)sky_host,
+        .byte_count = sizeof sky_host,
+        .normalized = 0,
+        .bilinear = 0,
+    };
+    draw.texture[1] = (Nv2aWorldTexture){
+        .desc = {.offset = zeta_va, .width = NV2A_WORLD_WIDTH, .height = NV2A_WORLD_HEIGHT,
+                 .pitch = NV2A_WORLD_WIDTH * 4, .color = 0x3Fu, .addr_u = 3, .addr_v = 3},
+        .bytes = zero_depth_tex, /* all zeros in guest RAM; must resolve GPU depth! */
+        .byte_count = sizeof zero_depth_tex,
+        .normalized = 0,
+        .bilinear = 1, /* backend must force point filtering for depth */
+    };
+    {
+        const float px[6] = {0, 640, 0, 0, 640, 640};
+        const float py[6] = {0, 0, 480, 480, 0, 480};
+        for (unsigned i = 0; i < 6; i++) {
+            memset(&vertices[i], 0, sizeof vertices[i]);
+            vertices[i].pos[0] = px[i];
+            vertices[i].pos[1] = py[i];
+            vertices[i].pos[2] = 16712200.0f;
+            vertices[i].pos[3] = 1.0f;
+            vertices[i].tex[0][0] = px[i];
+            vertices[i].tex[0][1] = py[i];
+            vertices[i].tex[0][3] = 1.0f;
+            vertices[i].tex[1][0] = px[i];
+            vertices[i].tex[1][1] = py[i];
+            vertices[i].tex[1][3] = 1.0f;
+        }
+    }
+    if (!backend->draw(&draw))
+        return 0;
+    backend->sync(NULL, 0, NULL, 0);
+
+    const uint32_t pl = color[100 + 240 * NV2A_WORLD_WIDTH];
+    const uint32_t pm = color[320 + 240 * NV2A_WORLD_WIDTH];
+    const uint32_t pr = color[540 + 240 * NV2A_WORLD_WIDTH];
+    unsigned lr = (pl >> 16) & 255u, lg = (pl >> 8) & 255u;
+    unsigned mr = (pm >> 16) & 255u, mb = pm & 255u;
+    unsigned rr = (pr >> 16) & 255u, rg = (pr >> 8) & 255u, rb = pr & 255u;
+    int fog_ok = (lg > 240u && lr < 15u) &&
+                 (mr > 240u && mb < 20u) &&
+                 (rr > 245u && rg < 10u && rb < 10u);
+
+    /* Direct fmt 0x3F channel verification on right third (cleared z24=0xFFFFFF, stencil=0x5A). */
+    draw.program = &prog_t1;
+    state.blend_enable = 0;
+    state.depth_test_enable = 0;
+    memset(&draw.texture[0], 0, sizeof draw.texture[0]);
+    if (!backend->draw(&draw))
+        return 0;
+    backend->sync(NULL, 0, NULL, 0);
+    const uint32_t raw_px = color[540 + 240 * NV2A_WORLD_WIDTH];
+    const uint32_t raw_l = color[100 + 240 * NV2A_WORLD_WIDTH];
+    int chan_ok = (raw_px == 0xFF5AFFFFu) &&
+                  (((raw_l >> 16) & 255u) == 0x5Au) && /* R = stencil */
+                  (((raw_l >> 24) & 255u) == 0xFFu);   /* A = z24[23:16] */
+    printf("depth_as_texture_fog: near=%08X mid=%08X sky=%08X raw_sky=%08X raw_near=%08X (%s)\n",
+           pl, pm, pr, raw_px, raw_l, (fog_ok && chan_ok) ? "PASS" : "FAIL");
+    return fog_ok && chan_ok;
 }
 
 static int run_fixture(void)
@@ -580,7 +741,145 @@ static int run_fixture(void)
                color[p], depth[p],
                (color[p] == 0xFF4488CCu && depth[p] == 500.0f) ? "PASS" : "FAIL");
     }
+
+    /* Back-face culling: quad() emits CW triangles in Y-down screen space. */
+    {
+        const unsigned p = 10 * NV2A_WORLD_WIDTH + 10;
+        int cull_ok = 1;
+        memset(&draw.texture[0], 0, sizeof draw.texture[0]);
+        memset(&draw.texture[1], 0, sizeof draw.texture[1]);
+        raw.stage_program = 0;
+        raw.final0 = 4;
+        raw.final1 = 0x1400;
+        nv2a_rc_prepare(&program, &raw);
+        draw.visibility = 0;
+        draw.depth = depth;
+        state.depth_test_enable = 0;
+        state.depth_write = 0;
+        state.alpha_test_enable = 0;
+        state.stencil_enable = 0;
+        state.color_mask = 0x01010101;
+        state.clip_plane_mode = 0;
+        backend->clear_color(color, 0xFF000000u, 0x01010101, 0, 0);
+
+        /* 1. GL_BACK + GL_CCW: CW quad is back-facing -> culled */
+        state.cull_enable = 1; state.cull_face = 0x405u; state.front_face = 0x901u;
+        quad(0, 0, 0.0f, 0xFF001122u);
+        if (!backend->draw(&draw)) return 60;
+        backend->sync(NULL, 0, NULL, 0);
+        cull_ok &= (color[p] == 0xFF000000u);
+
+        /* 2. GL_FRONT + GL_CCW: CW quad is back-facing -> drawn */
+        state.cull_enable = 1; state.cull_face = 0x404u; state.front_face = 0x901u;
+        quad(0, 0, 0.0f, 0xFF11AA22u);
+        if (!backend->draw(&draw)) return 61;
+        backend->sync(NULL, 0, NULL, 0);
+        cull_ok &= (color[p] == 0xFF11AA22u);
+
+        /* 3. GL_BACK + GL_CW: CW quad is front-facing -> drawn */
+        state.cull_enable = 1; state.cull_face = 0x405u; state.front_face = 0x900u;
+        quad(0, 0, 0.0f, 0xFF22BB33u);
+        if (!backend->draw(&draw)) return 62;
+        backend->sync(NULL, 0, NULL, 0);
+        cull_ok &= (color[p] == 0xFF22BB33u);
+
+        /* 4. GL_FRONT + GL_CW: CW quad is front-facing -> culled */
+        state.cull_enable = 1; state.cull_face = 0x404u; state.front_face = 0x900u;
+        quad(0, 0, 0.0f, 0xFFAA0000u);
+        if (!backend->draw(&draw)) return 63;
+        backend->sync(NULL, 0, NULL, 0);
+        cull_ok &= (color[p] == 0xFF22BB33u);
+
+        /* 5. GL_FRONT_AND_BACK: always culled */
+        state.cull_enable = 1; state.cull_face = 0x408u; state.front_face = 0x901u;
+        quad(0, 0, 0.0f, 0xFFBB0000u);
+        if (!backend->draw(&draw)) return 64;
+        backend->sync(NULL, 0, NULL, 0);
+        cull_ok &= (color[p] == 0xFF22BB33u);
+
+        /* 6. cull_enable = 0: drawn */
+        state.cull_enable = 0; state.cull_face = 0; state.front_face = 0;
+        quad(0, 0, 0.0f, 0xFF33CC44u);
+        if (!backend->draw(&draw)) return 65;
+        backend->sync(NULL, 0, NULL, 0);
+        cull_ok &= (color[p] == 0xFF33CC44u);
+
+        printf("culling: color=%08X (%s)\n", color[p], cull_ok ? "PASS" : "FAIL");
+        ok &= cull_ok;
+    }
+
+    /* SHADER_STAGE_PROGRAM mode 5 (CLIPPLANE): per-pixel discard from tc0. */
+    {
+        const unsigned pl = 4 + 16 * NV2A_WORLD_WIDTH;
+        const unsigned pr = (SIDE - 4) + 16 * NV2A_WORLD_WIDTH;
+        int clip_ok = 1;
+        memset(&draw.texture[0], 0, sizeof draw.texture[0]);
+        memset(&draw.texture[1], 0, sizeof draw.texture[1]);
+        raw.stage_program = 5u;
+        raw.final0 = 4;
+        raw.final1 = 0x1400;
+        nv2a_rc_prepare(&program, &raw);
+        draw.visibility = 0;
+        draw.depth = depth;
+        state.cull_enable = 0;
+        state.depth_test_enable = 0;
+        state.depth_write = 0;
+        state.alpha_test_enable = 0;
+        state.stencil_enable = 0;
+        state.color_mask = 0x01010101;
+        backend->clear_color(color, 0xFF000000u, 0x01010101, 0, 0);
+
+        /* clip_plane_mode = 0 (ge=0 on all 4 channels): discard when tc.x < 0. */
+        state.clip_plane_mode = 0u;
+        quad(0, 0, 0.0f, 0xFF55AAFFu);
+        for (unsigned i = 0; i < 6; i++) {
+            vertices[i].tex[0][0] = (points[i][0] / SIDE) * 2.0f - 1.0f;
+            vertices[i].tex[0][1] = 1.0f;
+            vertices[i].tex[0][2] = 1.0f;
+            vertices[i].tex[0][3] = 1.0f;
+        }
+        if (!backend->draw(&draw)) return 66;
+        backend->sync(NULL, 0, NULL, 0);
+        clip_ok &= (color[pl] == 0xFF000000u && color[pr] == 0xFF55AAFFu);
+
+        /* clip_plane_mode = 1 (ge=1 on channel 0): discard when tc.x >= 0. */
+        state.clip_plane_mode = 1u;
+        quad(0, 0, 0.0f, 0xFFFF55AAu);
+        for (unsigned i = 0; i < 6; i++) {
+            vertices[i].tex[0][0] = (points[i][0] / SIDE) * 2.0f - 1.0f;
+            vertices[i].tex[0][1] = 1.0f;
+            vertices[i].tex[0][2] = 1.0f;
+            vertices[i].tex[0][3] = 1.0f;
+        }
+        if (!backend->draw(&draw)) return 67;
+        backend->sync(NULL, 0, NULL, 0);
+        clip_ok &= (color[pl] == 0xFFFF55AAu && color[pr] == 0xFF55AAFFu);
+
+        /* Depth-only clip-plane draw must still discard clipped pixels. */
+        backend->clear_depth(depth, 3, 10000.0f, 0);
+        state.color_mask = 0;
+        state.depth_test_enable = 1;
+        state.depth_write = 1;
+        state.depth_func = 0x203; /* LEQUAL */
+        state.clip_plane_mode = 0u;
+        quad(0, 0, 500.0f, 0xFFFFFFFFu);
+        for (unsigned i = 0; i < 6; i++) {
+            vertices[i].tex[0][0] = (points[i][0] / SIDE) * 2.0f - 1.0f;
+            vertices[i].tex[0][1] = 1.0f;
+            vertices[i].tex[0][2] = 1.0f;
+            vertices[i].tex[0][3] = 1.0f;
+        }
+        if (!backend->draw(&draw)) return 68;
+        backend->sync(NULL, 0, depth, 0);
+        clip_ok &= (depth[pl] == 10000.0f && depth[pr] == 500.0f);
+
+        state.clip_plane_mode = 0u;
+        printf("clip_plane mode 5: left=%08X right=%08X depth=(%.1f, %.1f) (%s)\n",
+               color[pl], color[pr], depth[pl], depth[pr], clip_ok ? "PASS" : "FAIL");
+        ok &= clip_ok;
+    }
     ok &= check_vertex_program();
+    ok &= test_depth_as_texture_fog();
     return !ok;
 }
 

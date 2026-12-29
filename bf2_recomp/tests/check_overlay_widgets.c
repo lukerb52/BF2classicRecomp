@@ -12,14 +12,26 @@ void xbox_FramebufferWindowUnlockOverlay(void) {}
 #endif
 
 void xbox_InputKeysClear(void) {}
+static int s_test_wants_custom_cursor = 0;
+int mkb_wants_custom_cursor(void) { return s_test_wants_custom_cursor; }
 void mkb_apply_live_config(double sens, double sens_x, double sens_y, double dz, int smooth, int invert_y, long full)
 {
     (void)sens; (void)sens_x; (void)sens_y; (void)dz; (void)smooth; (void)invert_y; (void)full;
+}
+static int s_test_applied_binds[MKB_ACT_COUNT];
+void mkb_apply_bindings(const int binds[MKB_ACT_COUNT])
+{
+    if (binds) memcpy(s_test_applied_binds, binds, sizeof(s_test_applied_binds));
 }
 void xbox_apu_set_volume(int percent) { (void)percent; }
 void xbox_apu_set_muted(int muted) { (void)muted; }
 void xbox_apu_set_hrtf(int enabled) { (void)enabled; }
 void gpu_world_set_occlusion_conservative(int enabled) { (void)enabled; }
+void gpu_world_apply_present_config(const char *aspect, int cas, int vsync, int show_fps, int fps_limit)
+{
+    (void)aspect; (void)cas; (void)vsync; (void)show_fps; (void)fps_limit;
+}
+int xnet_hle_has_active_sockets(void) { return 0; }
 void gpu_world_get_frame_history(float *out_ms, int max_count, int *out_count)
 {
     (void)out_ms; (void)max_count;
@@ -59,9 +71,10 @@ int main(void)
     assert(overlay_is_open());
     printf("  [PASS] overlay_toggle\n");
 
-    /* 2. Tab Navigation (Display -> Controls -> Audio/Sys -> Network -> Display) */
+    /* 2. Tab Navigation (Display -> Controls -> Keybinds -> Audio/Sys -> Network -> Display) */
     overlay_next_tab(); // Display -> Controls
-    overlay_next_tab(); // Controls -> Telemetry
+    overlay_next_tab(); // Controls -> Keybinds
+    overlay_next_tab(); // Keybinds -> Telemetry
     overlay_next_tab(); // Telemetry -> Network
     overlay_next_tab(); // Network -> Display
     overlay_prev_tab(); // Display -> Network
@@ -112,6 +125,24 @@ int main(void)
     assert(fabsf(cfg->mouse_sens - 1.4f) < 0.01f);
     printf("  [PASS] overlay_adjust_value on Controls tab\n");
 
+    // Switch to Keybinds Tab and test live rebind + ESC cancel
+    overlay_next_tab();
+    assert(!overlay_is_capturing_bind());
+    overlay_navigate(1); // Row 1 = MKB_ACT_ZOOM
+    overlay_activate();
+    assert(overlay_is_capturing_bind());
+    assert(overlay_on_bind_input(MKB_BIND_X2));
+    assert(!overlay_is_capturing_bind());
+    assert(cfg->binds[MKB_ACT_ZOOM] == MKB_BIND_X2);
+    assert(s_test_applied_binds[MKB_ACT_ZOOM] == MKB_BIND_X2);
+    // Cancel rebind with 0 (ESC)
+    overlay_activate();
+    assert(overlay_is_capturing_bind());
+    assert(overlay_on_bind_input(0));
+    assert(!overlay_is_capturing_bind());
+    assert(cfg->binds[MKB_ACT_ZOOM] == MKB_BIND_X2);
+    printf("  [PASS] overlay keybinds capture, live rebind, and ESC cancel\n");
+
     // Switch to Audio / Sys Tab: Row 0 volume, Row 1 mute, Row 2 HRTF, Row 3 buffer depth
     overlay_next_tab();
     cfg->audio_volume = 80;
@@ -151,6 +182,20 @@ int main(void)
     overlay_on_mouse_click(900, 550, false);
     assert(!overlay_is_open());
     printf("  [PASS] overlay_on_mouse_click close\n");
+
+    /* 5. Custom cursor visibility gating */
+    s_test_wants_custom_cursor = 0;
+    overlay_set_mouse_in_window(true);
+    assert(!overlay_cursor_visible());
+    s_test_wants_custom_cursor = 1;
+    assert(overlay_cursor_visible());
+    overlay_set_mouse_in_window(false);
+    assert(!overlay_cursor_visible());
+    overlay_set_mouse_in_window(true);
+    overlay_set_mouse_button(true);
+    overlay_set_mouse_button(false);
+    assert(overlay_cursor_visible());
+    printf("  [PASS] overlay_cursor_visible & mouse state helpers\n");
 
     printf("All Overlay Widgets & Navigation tests passed!\n");
     return 0;

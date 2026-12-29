@@ -45,6 +45,7 @@ typedef struct {
 /* Initialize/shutdown core HLE networking (safe to call from main or CTest). */
 int  xnet_hle_init(void);
 void xnet_hle_shutdown(void);
+int  xnet_hle_has_active_sockets(void);
 void xnet_hle_get_status(XNetHleStatus *out);
 
 /* Allow native unit tests or runtime hooks to override virtual/loopback config. */

@@ -18,9 +18,12 @@
  *   - Intercept D3D/audio calls for custom rendering or sound
  */
 
+#include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include "recomp_types.h"
 #include "xnet_hle.h"
+#include "mkb_input.h"
 
 /* ── ICALL trace ring buffer ───────────────────────────────── */
 
@@ -150,6 +153,53 @@ static void sub_0037A34C(void)
     g_fp_top = (g_fp_top + 1) & 7;
     g_fp_stack[g_fp_top] = 0.0;
     g_esp += 4;
+}
+
+/* Direct PC mouse look injection called from sub_0025A530 after sub_0025D040
+ * processes Player 0's controller state. Sets bit 30 (0x40000000u) on
+ * InputBuffer+0x10 so BF2 uses its native PC mouse path (no stick ramp, no
+ * aim-assist slowdown, [-16, +16] float range) while preserving weapon zoom. */
+void bf2_mkb_apply_direct_look(float dt_sec)
+{
+    static int s_debug_on = -1;
+    static unsigned s_log_div = 0;
+    uint32_t input_buf = MEM32(0x00BF7120u + 0x25Cu);
+    float yaw = 0.0f, pitch = 0.0f;
+    int active;
+
+    if (input_buf < 0x00010000u || input_buf > 0x03FFFFE0u)
+        return;
+
+    active = mkb_consume_direct_aim((double)dt_sec, &yaw, &pitch);
+    if (active && (yaw != 0.0f || pitch != 0.0f)) {
+        float pad_yaw = MEMF(input_buf + 0x8u);
+        float pad_pitch = MEMF(input_buf + 0xCu);
+        int pad_looking = (fabsf(pad_yaw) > 0.01f || fabsf(pad_pitch) > 0.01f);
+
+        MEM32(input_buf + 0x10u) =
+            (MEM32(input_buf + 0x10u) & ~0x80000000u) | 0x40000000u;
+        if (!pad_looking) {
+            MEMF(input_buf + 0x8u) = yaw;
+            MEMF(input_buf + 0xCu) = pitch;
+        } else {
+            MEMF(input_buf + 0x8u) = pad_yaw + yaw;
+            MEMF(input_buf + 0xCu) = pad_pitch + pitch;
+        }
+
+        if (s_debug_on < 0) {
+            const char *dbg = getenv("RECOMP_MKB_DEBUG");
+            s_debug_on = (dbg && *dbg && *dbg != '0');
+        }
+        if (s_debug_on && (s_log_div++ % 30u) == 0u) {
+            fprintf(stderr, "  [MKB-DIRECT] dt=%.4f yaw=%.3f pitch=%.3f flags=0x%08X\n",
+                    dt_sec, yaw, pitch, MEM32(input_buf + 0x10u));
+            fflush(stderr);
+        }
+    } else {
+        /* Leave InputBuffer+0x8/+0xC untouched and clear PC-mouse bit 30 so
+         * controller stick input uses BF2's native sensitivity and curves. */
+        MEM32(input_buf + 0x10u) &= ~0x40000000u;
+    }
 }
 
 /* ── Manual function overrides ─────────────────────────────── */

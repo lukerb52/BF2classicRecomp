@@ -41032,6 +41032,7 @@ loc_0025A527: ;
  * CC: cdecl, 1 params, returns int_or_void
  * Frame: fpo_leaf
  */
+extern void bf2_mkb_apply_direct_look(float dt_sec);
 void sub_0025A530(void)
 {
     uint32_t ebp = 0;
@@ -41496,6 +41497,7 @@ loc_0025A7F2: ;
     if (CMP_L(_fas, _fbs)) goto loc_0025A647; /* jl: less (signed <) */
 
 loc_0025A805: ;
+    bf2_mkb_apply_direct_look(MEMF(esp + 0x18));
     ebx = MEM32(esp + 0x18);
     esi = edi + 0xA98;
     edi = 4;

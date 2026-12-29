@@ -68,6 +68,13 @@ void overlay_draw_sparkline(OverlayBatch *batch, float x, float y, float w, floa
                             const float *samples, int count, float min_v, float max_v, float ref_v,
                             uint32_t bar_good, uint32_t bar_warn, uint32_t bar_bad, uint32_t ref_col);
 
+/* Draw arbitrary colored triangle using solid white atlas texel */
+void overlay_draw_tri(OverlayBatch *batch, float x0, float y0, float x1, float y1, float x2, float y2,
+                      uint32_t c0, uint32_t c1, uint32_t c2);
+
+/* Draw custom Star Wars Holo-HUD pointer cursor with exact hotspot at (x, y) */
+void overlay_draw_cursor(OverlayBatch *batch, float x, float y, bool pressed, bool overlay_active);
+
 /* Generates 128x128 8-bit luminance texture atlas */
 void overlay_font_build_atlas(uint8_t *atlas_out, uint32_t width, uint32_t height);
 

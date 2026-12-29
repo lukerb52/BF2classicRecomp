@@ -161,12 +161,19 @@ else()
 endif()
 add_test(NAME check_xnet_hle COMMAND check_xnet_hle)
 
+add_executable(check_mkb_aim tests/check_mkb_aim.c)
+target_link_libraries(check_mkb_aim PRIVATE xbox_input)
+if(NOT WIN32)
+    target_link_libraries(check_mkb_aim PRIVATE m)
+endif()
+add_test(NAME check_mkb_aim COMMAND check_mkb_aim)
+
 if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(check_overlay_config
         tests/check_overlay_config.c
         src/overlay_config.c
     )
-    target_include_directories(check_overlay_config PRIVATE src)
+    target_include_directories(check_overlay_config PRIVATE src "${XBOXRECOMP_DIR}/src/input")
     add_test(NAME check_overlay_config COMMAND check_overlay_config)
 
     add_executable(check_overlay_draw
@@ -184,7 +191,7 @@ if(WIN32 OR BF2_ENABLE_OPENGL)
         src/overlay_draw.c
         src/overlay_config.c
     )
-    target_include_directories(check_overlay_widgets PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}")
+    target_include_directories(check_overlay_widgets PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}" "${XBOXRECOMP_DIR}/src/input")
     if(WIN32)
         target_link_libraries(check_overlay_widgets PRIVATE d3d11 d3dcompiler dxgi)
     else()
@@ -196,7 +203,7 @@ if(WIN32 OR BF2_ENABLE_OPENGL)
 endif()
 
 # These fixtures use assert for their checks, including in Release builds.
-foreach(test_target check_cli_args check_xnet_hle check_overlay_config check_overlay_draw check_overlay_widgets)
+foreach(test_target check_cli_args check_xnet_hle check_mkb_aim check_overlay_config check_overlay_draw check_overlay_widgets)
     if(TARGET ${test_target})
         if(MSVC)
             target_compile_options(${test_target} PRIVATE /UNDEBUG)

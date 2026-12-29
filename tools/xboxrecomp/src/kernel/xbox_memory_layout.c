@@ -25,6 +25,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <setjmp.h>
+#ifdef _WIN32
+#include <intrin.h>
+#endif
 #if !defined(_WIN32)
 #include <unistd.h>   /* _exit */
 #endif
@@ -1441,18 +1444,34 @@ void xbox_Nv2aAckBusyBits(void)
     nv2a_ack_busy_bits(0);
 }
 
+void xbox_GuestSpinPause(unsigned iter)
+{
+#ifdef _WIN32
+    if (iter <= 64u)
+        _mm_pause();
+    else if ((iter & 511u) == 0u)
+        Sleep(0);
+    else
+        SwitchToThread();
+#else
+    (void)iter;
+    sched_yield();
+#endif
+}
+
 void xbox_Nv2aKickFlush(void)
 {
     extern int nv2a_pb_exec_flip_poll(void);
+    unsigned spin = 0;
 #ifdef _WIN32
     _ReadWriteBarrier();
     MemoryBarrier();
     while (nv2a_pb_exec_flip_poll())
-        Sleep(0);
+        xbox_GuestSpinPause(++spin);
 #else
     __sync_synchronize();
     while (nv2a_pb_exec_flip_poll())
-        sched_yield();
+        xbox_GuestSpinPause(++spin);
 #endif
 }
 
@@ -1474,7 +1493,9 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
      * 100% means the two threads take turns rather than overlapping, and the
      * pass is the frame. RECOMP_RASTER_TIMING prints it with the draw timing. */
     uint64_t busy_ns = 0, window_start = 0;
+    unsigned idle_passes = 0;
     while (!InterlockedCompareExchange(&g_nv2a_ack_stop, 0, 0)) {
+        int walked_work = 0;
         /* A flip held for its vblank (nv2a_flip_hold.h): this pass walks
          * nothing, leaves DMA_GET where it is and acknowledges no PFB flush,
          * which is how the title feels the console's FLIP_STALL. Nothing is
@@ -1540,6 +1561,8 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
             uint32_t put = *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT);
             if (!flip_held
                     && (put != last_put || (now_ms - last_put_ms) > 2000)) {
+                if (put != last_put)
+                    walked_work = 1;
                 /* Survey the segment the title just submitted, once. */
                 {
                     extern void nv2a_pb_scan(uint32_t);
@@ -1717,7 +1740,18 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
         *(volatile uint32_t *)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT)
                                + g_memory_offset) = GetTickCount();
 
-        Sleep(0);  /* yield; the waiter is spinning on another core */
+        if (walked_work) {
+            idle_passes = 0;
+            SwitchToThread();
+        } else {
+            idle_passes++;
+            if (idle_passes < 64u) {
+                _mm_pause();
+                SwitchToThread();
+            } else {
+                Sleep(1);
+            }
+        }
     }
     return 0;
 }

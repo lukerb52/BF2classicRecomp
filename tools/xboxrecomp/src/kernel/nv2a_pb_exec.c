@@ -931,6 +931,7 @@ static void current_render_state(Nv2aRenderState *r)
     r->stencil_fail      = s_reg[0x0370 / 4];        /* SET_STENCIL_OP_FAIL */
     r->stencil_zfail     = s_reg[0x0374 / 4];        /* SET_STENCIL_OP_ZFAIL */
     r->stencil_zpass     = s_reg[0x0378 / 4];        /* SET_STENCIL_OP_ZPASS */
+    r->clip_plane_mode   = s_gpu.clip_plane_mode;    /* SET_SHADER_CLIP_PLANE_MODE */
 }
 
 static int sample_texture(uint32_t u, uint32_t v, uint32_t *argb);
@@ -1166,8 +1167,13 @@ static void clear_surface(uint32_t param)
     /* Progress markers, interleaved with everything else in the log. The
      * summary says drawing stopped; only a marker next to the surrounding
      * activity says what the title was doing when it stopped. */
-    if ((s_gpu.clears % 100) == 0)
-        fprintf(stderr, "  [GPU] clear #%u\n", s_gpu.clears);
+    {
+        static int s_gpu_clear_log = -1;
+        if (s_gpu_clear_log < 0)
+            s_gpu_clear_log = (getenv("RECOMP_GPU_DEBUG") != NULL || getenv("RECOMP_RASTER_TIMING") != NULL) ? 1 : 0;
+        if (s_gpu_clear_log && (s_gpu.clears % 100) == 0)
+            fprintf(stderr, "  [GPU] clear #%u\n", s_gpu.clears);
+    }
     /* Distinct clear colours actually used. "Cleared to black" and "the clear
      * never ran" look identical in the framebuffer, and only one of them is a
      * bug -- so record what was asked for, not just how often. */
@@ -3562,9 +3568,6 @@ static int xf_try_world_backend(void)
     Nv2aRenderState state;
     int bilinear, aniso;
 
-    if (s_gpu.clip_plane_mode)
-        return WORLD_PROGRAM;
-
     int is_640x480 = (s_gpu.pitch == NV2A_WORLD_WIDTH * 4 &&
                       s_gpu.clip_w > 0 && s_gpu.clip_w <= NV2A_WORLD_WIDTH &&
                       s_gpu.clip_h > 0 && s_gpu.clip_h <= NV2A_WORLD_HEIGHT);
@@ -3577,13 +3580,12 @@ static int xf_try_world_backend(void)
         note_stage_fallback(s_gpu.rc.stage_program);
         return WORLD_PROGRAM;
     }
+    /* Cubemap (3) and clip-plane (5) go to the GPU; a non-cube mode-3 stage
+     * stays on the CPU. */
     for (int st = 0; st < 4; st++) {
         uint32_t mode = (s_gpu.rc.stage_program >> (st * 5)) & 0x1Fu;
 
-        /* Cubemap (3) goes to the GPU when the stage texture is a cube; the
-         * shader matches rc_stage_fetch's face selection. A non-cube mode-3
-         * stage and the clip-plane mode (5) stay on the CPU. */
-        if (mode == 5 || mode > world_stage_max()
+        if (mode > world_stage_max()
             || (mode == 3 && !s_gpu.texs[st].cube)) {
             note_stage_fallback(s_gpu.rc.stage_program);
             return WORLD_PROGRAM;
@@ -3644,8 +3646,6 @@ static int vsh_try_world_backend(void)
     }
     if (!s_gpu_vsh || !s_world_backend || !s_world_backend->draw_program)
         return 0;
-    if (s_gpu.clip_plane_mode)
-        return 0;
 
     if (!surface_begin_batch((const uint8_t *)xbox_GetMemoryOffset()))
         return 0;
@@ -3667,7 +3667,7 @@ static int vsh_try_world_backend(void)
 
     for (int st = 0; st < 4; st++) {
         uint32_t mode = (s_gpu.rc.stage_program >> (st * 5)) & 0x1Fu;
-        if (mode == 5 || mode > world_stage_max() || (mode == 3 && !s_gpu.texs[st].cube))
+        if (mode > world_stage_max() || (mode == 3 && !s_gpu.texs[st].cube))
             return 0;
     }
 
@@ -4139,9 +4139,10 @@ static void raster_xf_triangle(XfBatchGeometry *batch, const Nv2aVshOutput *va, 
         return;
     }
     if (s_world_backend && s_reg[0x032C / 4] && s_reg[0x0308 / 4]) {
-        uint32_t face = s_reg[0x039C / 4];
-        int front = s_reg[0x03A0 / 4] == 0x901 ? area < 0 : area > 0;
-        if (face == 0x408 || (front ? face == 0x404 : face == 0x405))
+        uint32_t face = s_reg[0x039C / 4] ? s_reg[0x039C / 4] : 0x405u;
+        uint32_t ff = s_reg[0x03A0 / 4] ? s_reg[0x03A0 / 4] : 0x900u;
+        int front = (ff == 0x901u) ? (area < 0) : (area > 0);
+        if (face == 0x408u || (front ? face == 0x404u : face == 0x405u))
             return;
     }
     if (backend_draws()) {                     /* a back end rasterises */
@@ -5587,6 +5588,8 @@ static void method_body(uint32_t subch, uint32_t method, uint32_t param)
         s_reg[0x0364 / 4] = 0x207u;                            /* FUNC */
         s_reg[0x0360 / 4] = s_reg[0x036C / 4] = 0xFFu;         /* MASK, FUNC_MASK */
         s_reg[0x0370 / 4] = s_reg[0x0374 / 4] = s_reg[0x0378 / 4] = 0x1E00u;
+        s_reg[0x039C / 4] = 0x0405u; /* SET_CULL_FACE = GL_BACK */
+        s_reg[0x03A0 / 4] = 0x0900u; /* SET_FRONT_FACE = GL_CW (Xbox D3D8 default) */
         s_gpu.color_mask = 0x01010101u;           /* all channels, as reset */
         {
             int i;
@@ -6129,6 +6132,7 @@ static void method_body(uint32_t subch, uint32_t method, uint32_t param)
         break;
 
     /* Depth. */
+    case 0x0308: case 0x039C: case 0x03A0: break; /* CULL_FACE_ENABLE/FACE/FRONT_FACE (mirrored in s_reg) */
     case 0x030C: s_gpu.depth_test = param; break; /* DEPTH_TEST_ENABLE */
     case 0x0354: s_gpu.depth_func = param; break; /* DEPTH_FUNC */
     case 0x035C: s_gpu.depth_mask = param; break; /* DEPTH_MASK */

@@ -38,6 +38,7 @@
  * is the thing that receives the keys, so that is what has to remember
  * them. */
 #include "keyboard.h"   /* src/input */
+#include "mkb_input.h"  /* src/input */
 #include "gpu_present.h"
 #include "recomp_exit_hook.h"   /* src/platform */
 #include <stdbool.h>
@@ -50,11 +51,36 @@ extern bool overlay_is_open(void);
 extern void overlay_set_open(bool open);
 extern void overlay_toggle(void);
 extern void overlay_set_mouse_pos(int mouse_x, int mouse_y);
+extern void overlay_set_mouse_in_window(bool in_window);
+extern void overlay_set_mouse_button(bool down);
 extern void overlay_on_mouse_click(int mouse_x, int mouse_y, bool down);
+extern bool overlay_is_capturing_bind(void);
+extern bool overlay_on_bind_input(int code);
 extern void overlay_navigate(int delta_row);
 extern void overlay_adjust_value(int delta);
 extern void overlay_activate(void);
 extern void overlay_next_tab(void);
+
+static int s_has_focus = 1;
+static int s_mouse_in_client = 0;
+static int s_tracking_leave = 0;
+static int s_cursor_clipped = 0;
+static RECT s_last_clip_rect;
+static int s_was_relative = 0;
+static int s_was_custom = 0;
+
+static void fb_apply_clip(const RECT *clip)
+{
+    if (!s_cursor_clipped ||
+        clip->left != s_last_clip_rect.left ||
+        clip->top != s_last_clip_rect.top ||
+        clip->right != s_last_clip_rect.right ||
+        clip->bottom != s_last_clip_rect.bottom) {
+        ClipCursor(clip);
+        s_last_clip_rect = *clip;
+        s_cursor_clipped = 1;
+    }
+}
 
 static volatile LONG s_fb_running;
 static uint32_t      s_fb_va, s_fb_pitch, s_fb_width = 640, s_fb_height = 480;
@@ -177,9 +203,15 @@ void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch)
      * whichever surface is being drawn into. A black window cannot distinguish
      * "the read path is broken" from "the title rendered black", and pointing
      * it at memory known to have content settles that. */
-    const char *pin = getenv("RECOMP_FB_VA");
+    static int s_pin_checked = 0;
+    static uint32_t s_pin_va = 0;
+    if (!s_pin_checked) {
+        const char *pin = getenv("RECOMP_FB_VA");
+        s_pin_va = pin ? (uint32_t)strtoul(pin, NULL, 0) : 0u;
+        s_pin_checked = 1;
+    }
 
-    s_fb_va = pin ? (uint32_t)strtoul(pin, NULL, 0) : fb_va;
+    s_fb_va = s_pin_va ? s_pin_va : fb_va;
     if (pitch)
         s_fb_pitch = pitch;
 }
@@ -427,6 +459,10 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     switch (m) {
     case WM_CLOSE:
     case WM_DESTROY:
+        if (s_cursor_clipped) {
+            ClipCursor(NULL);
+            s_cursor_clipped = 0;
+        }
         /* Closing the window ends the run. Only stopping this thread left
          * every other one running -- audio played on, and the process had
          * to be ended from Task Manager. The guest has no exit path of its
@@ -445,11 +481,33 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         }
         return 0;
 
-    case WM_MOUSEMOVE:
-        if (overlay_is_open()) {
-            overlay_set_mouse_pos((short)LOWORD(l), (short)HIWORD(l));
+    case WM_SETCURSOR:
+        if (LOWORD(l) == HTCLIENT && s_has_focus && mkb_is_active()) {
+            SetCursor(NULL);
+            return TRUE;
         }
         break;
+
+    case WM_MOUSEMOVE:
+        overlay_set_mouse_pos((short)LOWORD(l), (short)HIWORD(l));
+        if (!s_tracking_leave) {
+            TRACKMOUSEEVENT tme;
+            tme.cbSize = sizeof(tme);
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = h;
+            tme.dwHoverTime = 0;
+            if (TrackMouseEvent(&tme))
+                s_tracking_leave = 1;
+        }
+        s_mouse_in_client = 1;
+        overlay_set_mouse_in_window(true);
+        break;
+
+    case WM_MOUSELEAVE:
+        s_tracking_leave = 0;
+        s_mouse_in_client = 0;
+        overlay_set_mouse_in_window(false);
+        return 0;
 
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN:
@@ -462,6 +520,19 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
             return 0;
         }
         if (overlay_is_open() && m == WM_KEYDOWN) {
+            if (overlay_is_capturing_bind()) {
+                if (w == VK_ESCAPE) {
+                    overlay_on_bind_input(0);
+                    return 0;
+                }
+                int code = (int)w;
+                if (w == VK_SHIFT || w == VK_CONTROL || w == VK_MENU) {
+                    int side = xbox_InputWin32SideVk((int)w, (uint32_t)l);
+                    if (side) code = side;
+                }
+                overlay_on_bind_input(code);
+                return 0;
+            }
             if (w == VK_UP)     { overlay_navigate(-1); return 0; }
             if (w == VK_DOWN)   { overlay_navigate(1); return 0; }
             if (w == VK_LEFT)   { overlay_adjust_value(-1); return 0; }
@@ -518,7 +589,13 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
      * Capturing the mouse while one is down delivers its release even
      * outside the window. */
     case WM_LBUTTONDOWN: case WM_LBUTTONUP:
+        overlay_set_mouse_button(m == WM_LBUTTONDOWN);
         if (overlay_is_open()) {
+            if (overlay_is_capturing_bind()) {
+                if (m == WM_LBUTTONDOWN)
+                    overlay_on_bind_input(MKB_BIND_LMB);
+                return 0;
+            }
             overlay_on_mouse_click((short)LOWORD(l), (short)HIWORD(l), m == WM_LBUTTONDOWN);
             return 0;
         }
@@ -527,6 +604,13 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_MBUTTONDOWN: case WM_MBUTTONUP:
     case WM_XBUTTONDOWN: case WM_XBUTTONUP:
         if (overlay_is_open()) {
+            if (overlay_is_capturing_bind()) {
+                if (m == WM_RBUTTONDOWN) overlay_on_bind_input(MKB_BIND_RMB);
+                else if (m == WM_MBUTTONDOWN) overlay_on_bind_input(MKB_BIND_MMB);
+                else if (m == WM_XBUTTONDOWN)
+                    overlay_on_bind_input((GET_XBUTTON_WPARAM(w) == XBUTTON1) ? MKB_BIND_X1 : MKB_BIND_X2);
+                return m == WM_XBUTTONDOWN || m == WM_XBUTTONUP ? TRUE : 0;
+            }
             return 0;
         }
         {
@@ -541,12 +625,106 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         }
         return m == WM_XBUTTONDOWN || m == WM_XBUTTONUP ? TRUE : 0;
 
+    case WM_SETFOCUS:
+        s_has_focus = 1;
+        mkb_feed_focus(1);
+        return 0;
+
+    case WM_ACTIVATE:
+        if (LOWORD(w) == WA_INACTIVE) {
+            s_has_focus = 0;
+            mkb_feed_focus(0);
+            xbox_InputKeysClear();
+            if (s_cursor_clipped) {
+                ClipCursor(NULL);
+                s_cursor_clipped = 0;
+            }
+        } else {
+            s_has_focus = 1;
+            mkb_feed_focus(1);
+        }
+        return 0;
+
     /* Alt-tabbing away with a key held would leave it held for ever. */
     case WM_KILLFOCUS:
+        s_has_focus = 0;
+        mkb_feed_focus(0);
         xbox_InputKeysClear();
+        if (s_cursor_clipped) {
+            ClipCursor(NULL);
+            s_cursor_clipped = 0;
+        }
         return 0;
     }
     return DefWindowProcA(h, m, w, l);
+}
+
+static void fb_sync_cursor(HWND h)
+{
+    int want_rel = mkb_wants_relative_mouse();
+    int want_custom = mkb_wants_custom_cursor();
+    int mode_changed = (want_rel != s_was_relative || want_custom != s_was_custom);
+
+    if (want_rel && s_has_focus) {
+        RECT rc;
+        if (GetClientRect(h, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+            POINT pt1 = { rc.left, rc.top };
+            POINT pt2 = { rc.right, rc.bottom };
+            RECT clip;
+            POINT cur;
+            ClientToScreen(h, &pt1);
+            ClientToScreen(h, &pt2);
+            clip.left = pt1.x;
+            clip.top = pt1.y;
+            clip.right = pt2.x;
+            clip.bottom = pt2.y;
+            fb_apply_clip(&clip);
+
+            if (!s_was_relative ||
+                (GetCursorPos(&cur) &&
+                 (cur.x <= clip.left + 8 || cur.x >= clip.right - 8 ||
+                  cur.y <= clip.top + 8 || cur.y >= clip.bottom - 8))) {
+                SetCursorPos((clip.left + clip.right) / 2, (clip.top + clip.bottom) / 2);
+            }
+        }
+    } else if (want_custom && s_has_focus) {
+        if (s_was_relative) {
+            POINT pt;
+            if (GetCursorPos(&pt) && ScreenToClient(h, &pt)) {
+                overlay_set_mouse_pos((int)pt.x, (int)pt.y);
+                s_mouse_in_client = 1;
+                overlay_set_mouse_in_window(true);
+            }
+        }
+        if (s_display_mode == 1) {
+            RECT rc;
+            if (GetClientRect(h, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+                POINT pt1 = { rc.left, rc.top };
+                POINT pt2 = { rc.right, rc.bottom };
+                RECT clip;
+                ClientToScreen(h, &pt1);
+                ClientToScreen(h, &pt2);
+                clip.left = pt1.x;
+                clip.top = pt1.y;
+                clip.right = pt2.x;
+                clip.bottom = pt2.y;
+                fb_apply_clip(&clip);
+            }
+        } else if (s_cursor_clipped) {
+            ClipCursor(NULL);
+            s_cursor_clipped = 0;
+        }
+    } else if (s_cursor_clipped) {
+        ClipCursor(NULL);
+        s_cursor_clipped = 0;
+    }
+
+    if (mode_changed && s_has_focus && s_mouse_in_client) {
+        SetCursor(mkb_is_active() ? NULL : LoadCursorA(NULL, IDC_ARROW));
+    }
+
+    s_was_relative = want_rel;
+    s_was_custom = want_custom;
 }
 
 /* The display formats an Xbox front buffer is actually set to. The pitch says
@@ -794,6 +972,7 @@ static DWORD WINAPI fb_thread(LPVOID unused)
             TranslateMessage(&msg);
             DispatchMessageA(&msg);
         }
+        fb_sync_cursor(hwnd);
         if (InterlockedExchange(&s_title_dirty, 0)) {
             char title_buf[256];
             AcquireSRWLockShared(&s_title_lock);
@@ -873,10 +1052,18 @@ static DWORD WINAPI fb_thread(LPVOID unused)
                 t0 = now; f0 = f;
             }
         }
-        if (!paced)
-            Sleep(16);                  /* D3D11's Present waited for vsync */
+        if (!paced) {
+            if (s_direct_present_active)
+                MsgWaitForMultipleObjects(0, NULL, FALSE, 16, QS_ALLINPUT);
+            else
+                Sleep(16);                  /* D3D11's Present waited for vsync */
+        }
     }
 
+    if (s_cursor_clipped) {
+        ClipCursor(NULL);
+        s_cursor_clipped = 0;
+    }
     s_hwnd = NULL;
     InterlockedExchange(&s_direct_present_active, 0);
     gpu_present_shutdown();
