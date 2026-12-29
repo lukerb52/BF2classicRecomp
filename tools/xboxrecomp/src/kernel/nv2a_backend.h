@@ -84,6 +84,7 @@ typedef struct {
      * that ignores these draws that pass over the whole surface. */
     uint32_t stencil_enable, stencil_func, stencil_ref, stencil_func_mask;
     uint32_t stencil_write_mask, stencil_fail, stencil_zfail, stencil_zpass;
+    uint32_t clip_plane_mode;                            /* SET_SHADER_CLIP_PLANE_MODE (0x17F8) */
 } Nv2aRenderState;
 
 typedef struct {

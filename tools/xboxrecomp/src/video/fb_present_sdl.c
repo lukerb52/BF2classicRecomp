@@ -57,7 +57,11 @@ extern bool overlay_is_open(void);
 __attribute__((weak)) void overlay_set_open(bool open) { (void)open; }
 __attribute__((weak)) void overlay_toggle(void) {}
 __attribute__((weak)) void overlay_set_mouse_pos(int mouse_x, int mouse_y) { (void)mouse_x; (void)mouse_y; }
+__attribute__((weak)) void overlay_set_mouse_in_window(bool in_window) { (void)in_window; }
+__attribute__((weak)) void overlay_set_mouse_button(bool down) { (void)down; }
 __attribute__((weak)) void overlay_on_mouse_click(int mouse_x, int mouse_y, bool down) { (void)mouse_x; (void)mouse_y; (void)down; }
+__attribute__((weak)) bool overlay_is_capturing_bind(void) { return false; }
+__attribute__((weak)) bool overlay_on_bind_input(int code) { (void)code; return false; }
 __attribute__((weak)) void overlay_navigate(int delta_row) { (void)delta_row; }
 __attribute__((weak)) void overlay_adjust_value(int delta) { (void)delta; }
 __attribute__((weak)) void overlay_activate(void) {}
@@ -67,7 +71,11 @@ __attribute__((weak)) void overlay_prev_tab(void) {}
 extern void overlay_set_open(bool open);
 extern void overlay_toggle(void);
 extern void overlay_set_mouse_pos(int mouse_x, int mouse_y);
+extern void overlay_set_mouse_in_window(bool in_window);
+extern void overlay_set_mouse_button(bool down);
 extern void overlay_on_mouse_click(int mouse_x, int mouse_y, bool down);
+extern bool overlay_is_capturing_bind(void);
+extern bool overlay_on_bind_input(int code);
 extern void overlay_navigate(int delta_row);
 extern void overlay_adjust_value(int delta);
 extern void overlay_activate(void);
@@ -601,6 +609,10 @@ int xbox_HostWindowMain(int (*guest_main)(void))
                         mkb_feed_focus(1);
                     } else if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
                         mkb_feed_focus(0);
+                    } else if (ev.window.event == SDL_WINDOWEVENT_ENTER) {
+                        overlay_set_mouse_in_window(true);
+                    } else if (ev.window.event == SDL_WINDOWEVENT_LEAVE) {
+                        overlay_set_mouse_in_window(false);
                     }
                     xbox_InputSdlEvent(&ev);
                 } else if (ev.type == SDL_KEYDOWN) {
@@ -627,6 +639,16 @@ int xbox_HostWindowMain(int (*guest_main)(void))
                     }
 
                     if (overlay_is_open()) {
+                        if (overlay_is_capturing_bind()) {
+                            if (sym == SDLK_ESCAPE) {
+                                overlay_on_bind_input(0);
+                            } else {
+                                int svk = xbox_InputSdlKeyToSideVk((int)sym);
+                                int vk = svk ? svk : xbox_InputSdlKeyToVk((int)sym);
+                                if (vk) overlay_on_bind_input(vk);
+                            }
+                            continue;
+                        }
                         if (sym == SDLK_UP)          overlay_navigate(-1);
                         else if (sym == SDLK_DOWN)   overlay_navigate(1);
                         else if (sym == SDLK_LEFT)   overlay_adjust_value(-1);
@@ -659,16 +681,30 @@ int xbox_HostWindowMain(int (*guest_main)(void))
                         if (svk) mkb_feed_key(svk, 0);
                     }
                 } else if (ev.type == SDL_MOUSEMOTION) {
-                    if (overlay_is_open()) {
+                    if (!rel_mouse_active) {
                         int sx, sy;
                         scale_mouse_to_drawable(ev.motion.x, ev.motion.y, &sx, &sy);
                         overlay_set_mouse_pos(sx, sy);
-                    } else if (rel_mouse_active || (ev.motion.state != 0)) {
+                        overlay_set_mouse_in_window(true);
+                    }
+                    if (!overlay_is_open() && (rel_mouse_active || (ev.motion.state != 0))) {
                         mkb_feed_mouse_delta(ev.motion.xrel, ev.motion.yrel);
                     }
                 } else if (ev.type == SDL_MOUSEBUTTONDOWN || ev.type == SDL_MOUSEBUTTONUP) {
                     int down = (ev.type == SDL_MOUSEBUTTONDOWN);
+                    if (ev.button.button == SDL_BUTTON_LEFT)
+                        overlay_set_mouse_button(down != 0);
                     if (overlay_is_open()) {
+                        if (overlay_is_capturing_bind()) {
+                            if (down) {
+                                if (ev.button.button == SDL_BUTTON_LEFT)        overlay_on_bind_input(MKB_BIND_LMB);
+                                else if (ev.button.button == SDL_BUTTON_RIGHT)  overlay_on_bind_input(MKB_BIND_RMB);
+                                else if (ev.button.button == SDL_BUTTON_MIDDLE) overlay_on_bind_input(MKB_BIND_MMB);
+                                else if (ev.button.button == SDL_BUTTON_X1)     overlay_on_bind_input(MKB_BIND_X1);
+                                else if (ev.button.button == SDL_BUTTON_X2)     overlay_on_bind_input(MKB_BIND_X2);
+                            }
+                            continue;
+                        }
                         if (ev.button.button == SDL_BUTTON_LEFT) {
                             int sx, sy;
                             scale_mouse_to_drawable(ev.button.x, ev.button.y, &sx, &sy);
@@ -694,13 +730,15 @@ int xbox_HostWindowMain(int (*guest_main)(void))
             xbox_FramebufferWindowUnlockOverlay();
         }
 
-        /* Sync relative mouse lock on the owning SDL main thread. */
+        /* Sync relative mouse lock and OS cursor visibility on the owning SDL main thread. */
         {
             int want_rel = mkb_wants_relative_mouse();
             if (want_rel != rel_mouse_active) {
                 if (SDL_SetRelativeMouseMode(want_rel ? SDL_TRUE : SDL_FALSE) == 0)
                     rel_mouse_active = want_rel;
             }
+            if (!want_rel)
+                SDL_ShowCursor(mkb_wants_custom_cursor() ? SDL_DISABLE : SDL_ENABLE);
         }
 
         /* Apply any pending title change from the render thread cleanly on main thread. */

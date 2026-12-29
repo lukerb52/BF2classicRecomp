@@ -26,13 +26,68 @@ static bool overlay_atomic_replace(const char *tmp_path, const char *ini_path)
 #endif
 
 extern void mkb_apply_live_config(double sens, double sens_x, double sens_y, double dz, int smooth, int invert_y, long full);
+extern void mkb_apply_bindings(const int binds[MKB_ACT_COUNT]);
 extern void xbox_apu_set_volume(int percent);
 extern void xbox_apu_set_muted(int muted);
 extern void xbox_apu_set_hrtf(int enabled);
 extern void gpu_world_set_occlusion_conservative(int enabled);
+extern void gpu_world_apply_present_config(const char *aspect, int cas, int vsync, int show_fps, int fps_limit);
 #ifdef _WIN32
 extern void xbox_FramebufferWindowApplyDisplay(int mode, int client_w, int client_h);
 #endif
+
+static bool file_exists_readable(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return false;
+    fclose(f);
+    return true;
+}
+
+void overlay_config_default_path(char *out, size_t cap)
+{
+    if (!out || cap == 0)
+        return;
+
+    if (file_exists_readable("bf2_recomp.ini")) {
+        snprintf(out, cap, "%s", "bf2_recomp.ini");
+        return;
+    }
+
+#ifdef _WIN32
+    {
+        char exe_path[MAX_PATH];
+        DWORD n = GetModuleFileNameA(NULL, exe_path, (DWORD)sizeof(exe_path));
+        if (n > 0 && n < sizeof(exe_path)) {
+            char *slash = strrchr(exe_path, '\\');
+            if (slash) {
+                char candidate[MAX_PATH];
+                char xbe_candidate[MAX_PATH];
+                size_t dir_len = (size_t)(slash - exe_path);
+                if (dir_len + 1 + strlen("bf2_recomp.ini") + 1 <= sizeof(candidate)) {
+                    memcpy(candidate, exe_path, dir_len);
+                    snprintf(candidate + dir_len, sizeof(candidate) - dir_len, "\\bf2_recomp.ini");
+                    if (file_exists_readable(candidate)) {
+                        snprintf(out, cap, "%s", candidate);
+                        return;
+                    }
+                    if (dir_len + 1 + strlen("default.xbe") + 1 <= sizeof(xbe_candidate)) {
+                        memcpy(xbe_candidate, exe_path, dir_len);
+                        snprintf(xbe_candidate + dir_len, sizeof(xbe_candidate) - dir_len, "\\default.xbe");
+                        if (file_exists_readable(xbe_candidate)) {
+                            snprintf(out, cap, "%s", candidate);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+#endif
+
+    snprintf(out, cap, "%s", "bf2_recomp.ini");
+}
 
 void overlay_config_defaults(OverlayConfig *cfg)
 {
@@ -53,7 +108,7 @@ void overlay_config_defaults(OverlayConfig *cfg)
     cfg->deadzone = 0.18f;
     cfg->mouse_smoothing = 0;
     cfg->mouse_invert_y = 0;
-    cfg->mouse_full = 48;
+    cfg->mouse_full = 14;
     cfg->show_fps = 1;
     cfg->audio_volume = 100;
     cfg->audio_mute = 0;
@@ -64,6 +119,7 @@ void overlay_config_defaults(OverlayConfig *cfg)
     strncpy(cfg->session_name, "SWBF2 Recomp Match", sizeof(cfg->session_name) - 1);
     cfg->session_name[sizeof(cfg->session_name) - 1] = '\0';
     cfg->net_port_base = 0;
+    mkb_bindings_defaults(cfg->binds);
 }
 
 static float clamp_f(float val, float min_v, float max_v)
@@ -97,7 +153,7 @@ void overlay_config_clamp(OverlayConfig *cfg)
     cfg->deadzone = clamp_f(cfg->deadzone, 0.0f, 0.9f);
     cfg->mouse_smoothing = cfg->mouse_smoothing ? 1 : 0;
     cfg->mouse_invert_y = cfg->mouse_invert_y ? 1 : 0;
-    cfg->mouse_full = clamp_i(cfg->mouse_full, 8, 128);
+    cfg->mouse_full = clamp_i(cfg->mouse_full, 4, 128);
     cfg->show_fps = cfg->show_fps ? 1 : 0;
     cfg->audio_volume = clamp_i(cfg->audio_volume, 0, 100);
     cfg->audio_mute = cfg->audio_mute ? 1 : 0;
@@ -203,6 +259,15 @@ bool overlay_config_load(OverlayConfig *cfg, const char *ini_path)
             cfg->session_name[sizeof(cfg->session_name) - 1] = '\0';
         } else if (!strcmp(key, "net_port_base")) {
             cfg->net_port_base = atoi(val);
+        } else {
+            for (int bi = 0; bi < MKB_ACT_COUNT; bi++) {
+                if (!strcmp(key, mkb_bind_ini_key((MkbAction)bi))) {
+                    int code = mkb_bind_code_from_name(val);
+                    if (code > 0)
+                        cfg->binds[bi] = code;
+                    break;
+                }
+            }
         }
     }
 
@@ -256,7 +321,11 @@ bool overlay_config_save(const OverlayConfig *cfg, const char *ini_path)
         fprintf(fout, "[Network]\n");
         fprintf(fout, "player_name=%s\n", cfg->player_name);
         fprintf(fout, "session_name=%s\n", cfg->session_name);
-        fprintf(fout, "net_port_base=%d\n", cfg->net_port_base);
+        fprintf(fout, "net_port_base=%d\n\n", cfg->net_port_base);
+        fprintf(fout, "[Keybinds]\n");
+        for (int bi = 0; bi < MKB_ACT_COUNT; bi++) {
+            fprintf(fout, "%s=%s\n", mkb_bind_ini_key((MkbAction)bi), mkb_bind_code_name(cfg->binds[bi]));
+        }
         fclose(fout);
         return overlay_atomic_replace(tmp_path, ini_path);
     }
@@ -264,7 +333,7 @@ bool overlay_config_save(const OverlayConfig *cfg, const char *ini_path)
     /* Preserve existing file comments and structure while updating values */
     char line[512];
     char current_section[64] = "";
-    bool seen_graphics = false, seen_controls = false, seen_audio = false, seen_network = false;
+    bool seen_graphics = false, seen_controls = false, seen_audio = false, seen_network = false, seen_keybinds = false;
     bool wrote_aspect = false, wrote_res_scale = false, wrote_vsync = false;
     bool wrote_fullscreen = false, wrote_win_w = false, wrote_win_h = false;
     bool wrote_fps_limit = false, wrote_cas = false, wrote_occ = false, wrote_show_fps = false;
@@ -272,6 +341,8 @@ bool overlay_config_save(const OverlayConfig *cfg, const char *ini_path)
     bool wrote_deadzone = false, wrote_smoothing = false, wrote_invert_y = false, wrote_full = false;
     bool wrote_volume = false, wrote_mute = false, wrote_hrtf = false, wrote_buf_count = false;
     bool wrote_player_name = false, wrote_session_name = false, wrote_net_port_base = false;
+    bool wrote_binds[MKB_ACT_COUNT];
+    memset(wrote_binds, 0, sizeof(wrote_binds));
 
     #define FLUSH_SECTION_KEYS() do { \
         if (!strcmp(current_section, "Graphics")) { \
@@ -302,6 +373,13 @@ bool overlay_config_save(const OverlayConfig *cfg, const char *ini_path)
             if (!wrote_player_name) { fprintf(fout, "player_name=%s\n", cfg->player_name); wrote_player_name = true; } \
             if (!wrote_session_name) { fprintf(fout, "session_name=%s\n", cfg->session_name); wrote_session_name = true; } \
             if (!wrote_net_port_base) { fprintf(fout, "net_port_base=%d\n", cfg->net_port_base); wrote_net_port_base = true; } \
+        } else if (!strcmp(current_section, "Keybinds")) { \
+            for (int _bi = 0; _bi < MKB_ACT_COUNT; _bi++) { \
+                if (!wrote_binds[_bi]) { \
+                    fprintf(fout, "%s=%s\n", mkb_bind_ini_key((MkbAction)_bi), mkb_bind_code_name(cfg->binds[_bi])); \
+                    wrote_binds[_bi] = true; \
+                } \
+            } \
         } \
     } while (0)
 
@@ -321,6 +399,7 @@ bool overlay_config_save(const OverlayConfig *cfg, const char *ini_path)
             if (!strcmp(current_section, "Controls")) seen_controls = true;
             if (!strcmp(current_section, "Audio"))    seen_audio = true;
             if (!strcmp(current_section, "Network"))  seen_network = true;
+            if (!strcmp(current_section, "Keybinds")) seen_keybinds = true;
             fputs(line, fout);
             continue;
         }
@@ -412,7 +491,17 @@ bool overlay_config_save(const OverlayConfig *cfg, const char *ini_path)
             fprintf(fout, "net_port_base=%d\n", cfg->net_port_base);
             wrote_net_port_base = true;
         } else {
-            fputs(line, fout);
+            bool matched_bind = false;
+            for (int bi = 0; bi < MKB_ACT_COUNT; bi++) {
+                if (!strcmp(key, mkb_bind_ini_key((MkbAction)bi))) {
+                    fprintf(fout, "%s=%s\n", mkb_bind_ini_key((MkbAction)bi), mkb_bind_code_name(cfg->binds[bi]));
+                    wrote_binds[bi] = true;
+                    matched_bind = true;
+                    break;
+                }
+            }
+            if (!matched_bind)
+                fputs(line, fout);
         }
     }
 
@@ -436,6 +525,11 @@ bool overlay_config_save(const OverlayConfig *cfg, const char *ini_path)
     if (!seen_network) {
         fprintf(fout, "\n[Network]\n");
         strncpy(current_section, "Network", sizeof(current_section) - 1);
+        FLUSH_SECTION_KEYS();
+    }
+    if (!seen_keybinds) {
+        fprintf(fout, "\n[Keybinds]\n");
+        strncpy(current_section, "Keybinds", sizeof(current_section) - 1);
         FLUSH_SECTION_KEYS();
     }
     #undef FLUSH_SECTION_KEYS
@@ -480,6 +574,7 @@ void overlay_config_apply_to_runtime(const OverlayConfig *cfg)
 
     OVERLAY_SETENV("RECOMP_OCCLUSION_MODE", cfg->occlusion_fast ? "conservative" : "exact");
     gpu_world_set_occlusion_conservative(cfg->occlusion_fast);
+    gpu_world_apply_present_config(cfg->aspect, cfg->cas, cfg->vsync, cfg->show_fps, cfg->fps_limit);
 
     snprintf(buf, sizeof(buf), "%d", cfg->show_fps);
     OVERLAY_SETENV("RECOMP_SHOW_FPS", buf);
@@ -528,7 +623,8 @@ void overlay_config_apply_to_runtime(const OverlayConfig *cfg)
     snprintf(buf, sizeof(buf), "%d", cfg->mouse_full);
     OVERLAY_SETENV("RECOMP_MKB_FULL", buf);
 
-    /* Update live input tuning in mkb_input engine */
+    /* Update live input tuning and keybindings in mkb_input engine */
     mkb_apply_live_config((double)cfg->mouse_sens, (double)cfg->mouse_sens_x, (double)cfg->mouse_sens_y,
                           (double)cfg->deadzone, cfg->mouse_smoothing, cfg->mouse_invert_y, (long)cfg->mouse_full);
+    mkb_apply_bindings(cfg->binds);
 }

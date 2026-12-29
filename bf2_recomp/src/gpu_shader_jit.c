@@ -1,5 +1,6 @@
 #define CINTERFACE
 #define COBJMACROS
+#include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <stdarg.h>
@@ -122,19 +123,29 @@ enum {
 
 enum { VSH_CACHE_BUCKETS = 1024, VSH_CACHE_MAX = 512 };
 
+enum {
+    SHADER_STATE_EMPTY     = 0,
+    SHADER_STATE_COMPILING = 1,
+    SHADER_STATE_READY     = 2,
+    SHADER_STATE_FAILED    = 3
+};
+
 typedef struct {
     int used;
+    volatile LONG state;
     uint64_t hash;
     uint32_t ins_count;
     uint32_t stream_mask;
     uint32_t *ins_copy;
-    ID3D11VertexShader *shader; /* NULL if compile failed (negative cache) */
+    ID3D11VertexShader *volatile shader; /* NULL if compiling or failed */
 } VshCacheEntry;
 
 static VshCacheEntry s_vsh_cache[VSH_CACHE_BUCKETS];
 static unsigned s_vsh_count = 0;
-static uint64_t s_vsh_hits = 0, s_vsh_misses = 0, s_vsh_fails = 0;
+static uint64_t s_vsh_hits = 0, s_vsh_misses = 0;
+static volatile LONGLONG s_vsh_fails = 0;
 static int s_vsh_jit_enabled = -1;
+static int s_async_shaders = -1;
 
 static const char *VSH_PREAMBLE =
 "StructuredBuffer<float4> g_const : register(t1);\n"
@@ -554,6 +565,126 @@ typedef struct {
 
 static VshRevSlot s_vsh_rev_cache[64];
 
+typedef struct PsJitKey {
+    uint32_t color_icw[8];
+    uint32_t alpha_icw[8];
+    uint32_t color_ocw[8];
+    uint32_t alpha_ocw[8];
+    uint32_t config[4];
+    uint32_t alpha_func; /* 0 = disabled, else 0x200..0x207 */
+} PsJitKey;
+
+typedef struct {
+    int used;
+    volatile LONG state;
+    uint64_t hash;
+    PsJitKey key;
+    ID3D11PixelShader *volatile shader;
+} PsCacheEntry;
+
+static ID3D11PixelShader *compile_ps_jit(ID3D11Device *device, const PsJitKey *k, uint64_t hash);
+
+/* ---- Async background shader compilation queue ---- */
+enum { JIT_JOB_VSH = 1, JIT_JOB_PS = 2, JIT_QUEUE_CAP = 512 };
+
+typedef struct {
+    int kind;
+    ID3D11Device *device;
+    VshCacheEntry *vsh_entry;
+    PsCacheEntry *ps_entry;
+} JitJob;
+
+static SRWLOCK s_jit_q_lock = SRWLOCK_INIT;
+static JitJob s_jit_queue[JIT_QUEUE_CAP];
+static unsigned s_jit_q_head = 0, s_jit_q_tail = 0;
+static HANDLE s_jit_wake_event = NULL;
+static HANDLE s_jit_worker = NULL;
+static volatile LONG s_jit_stop = 0;
+static volatile LONGLONG s_ps_fails = 0;
+
+static void shader_cache_flush_locked(void);
+
+static DWORD WINAPI jit_worker_proc(LPVOID unused)
+{
+    (void)unused;
+    for (;;) {
+        JitJob job;
+        int have = 0;
+        AcquireSRWLockExclusive(&s_jit_q_lock);
+        if (s_jit_q_head != s_jit_q_tail) {
+            job = s_jit_queue[s_jit_q_head];
+            s_jit_q_head = (s_jit_q_head + 1u) & (JIT_QUEUE_CAP - 1u);
+            have = 1;
+        }
+        ReleaseSRWLockExclusive(&s_jit_q_lock);
+
+        if (!have) {
+            shader_cache_flush_locked();
+            if (InterlockedCompareExchange(&s_jit_stop, 0, 0))
+                break;
+            WaitForSingleObject(s_jit_wake_event, INFINITE);
+            continue;
+        }
+
+        if (job.kind == JIT_JOB_VSH && job.vsh_entry) {
+            VshCacheEntry *e = job.vsh_entry;
+            ID3D11VertexShader *vs = compile_vsh_jit(job.device, e->ins_copy,
+                                                     e->ins_count, e->stream_mask, e->hash);
+            if (!vs)
+                InterlockedIncrement64(&s_vsh_fails);
+            InterlockedExchangePointer((PVOID volatile *)&e->shader, vs);
+            InterlockedExchange(&e->state, vs ? SHADER_STATE_READY : SHADER_STATE_FAILED);
+        } else if (job.kind == JIT_JOB_PS && job.ps_entry) {
+            PsCacheEntry *e = job.ps_entry;
+            ID3D11PixelShader *ps = compile_ps_jit(job.device, &e->key, e->hash);
+            if (!ps)
+                InterlockedIncrement64(&s_ps_fails);
+            InterlockedExchangePointer((PVOID volatile *)&e->shader, ps);
+            InterlockedExchange(&e->state, ps ? SHADER_STATE_READY : SHADER_STATE_FAILED);
+        }
+    }
+    return 0;
+}
+
+static int jit_worker_ensure_started(void)
+{
+    if (s_jit_worker)
+        return 1;
+    AcquireSRWLockExclusive(&s_jit_q_lock);
+    if (!s_jit_worker) {
+        if (!s_jit_wake_event)
+            s_jit_wake_event = CreateEventA(NULL, FALSE, FALSE, NULL);
+        if (s_jit_wake_event) {
+            InterlockedExchange(&s_jit_stop, 0);
+            s_jit_worker = CreateThread(NULL, 0, jit_worker_proc, NULL, 0, NULL);
+        }
+    }
+    int ok = (s_jit_worker != NULL);
+    ReleaseSRWLockExclusive(&s_jit_q_lock);
+    return ok;
+}
+
+static int jit_enqueue(int kind, ID3D11Device *device, VshCacheEntry *vsh_e, PsCacheEntry *ps_e)
+{
+    if (!jit_worker_ensure_started())
+        return 0;
+    int queued = 0;
+    AcquireSRWLockExclusive(&s_jit_q_lock);
+    unsigned next_tail = (s_jit_q_tail + 1u) & (JIT_QUEUE_CAP - 1u);
+    if (next_tail != s_jit_q_head) {
+        s_jit_queue[s_jit_q_tail].kind = kind;
+        s_jit_queue[s_jit_q_tail].device = device;
+        s_jit_queue[s_jit_q_tail].vsh_entry = vsh_e;
+        s_jit_queue[s_jit_q_tail].ps_entry = ps_e;
+        s_jit_q_tail = next_tail;
+        queued = 1;
+    }
+    ReleaseSRWLockExclusive(&s_jit_q_lock);
+    if (queued)
+        SetEvent(s_jit_wake_event);
+    return queued;
+}
+
 ID3D11VertexShader *gpu_jit_get_vsh(ID3D11Device *device,
                                     const uint32_t *instructions,
                                     uint32_t instruction_count,
@@ -600,16 +731,25 @@ ID3D11VertexShader *gpu_jit_get_vsh(ID3D11Device *device,
                 memcpy(copy, instructions, words * sizeof(uint32_t));
             }
             s_vsh_misses++;
-            ID3D11VertexShader *vs = compile_vsh_jit(device, instructions, count, mask16, h);
-            if (!vs)
-                s_vsh_fails++;
-            e->used = 1;
             e->hash = h;
             e->ins_count = count;
             e->stream_mask = mask16;
             e->ins_copy = copy;
-            e->shader = vs;
+            e->shader = NULL;
+            e->state = SHADER_STATE_COMPILING;
+            e->used = 1;
             s_vsh_count++;
+
+            if (env_enabled_default_on("RECOMP_ASYNC_SHADERS", &s_async_shaders) &&
+                jit_enqueue(JIT_JOB_VSH, device, e, NULL)) {
+                return NULL; /* Use uber-shader fallback until worker marks READY */
+            }
+
+            ID3D11VertexShader *vs = compile_vsh_jit(device, instructions, count, mask16, h);
+            if (!vs)
+                InterlockedIncrement64(&s_vsh_fails);
+            InterlockedExchangePointer((PVOID volatile *)&e->shader, vs);
+            InterlockedExchange(&e->state, vs ? SHADER_STATE_READY : SHADER_STATE_FAILED);
             if (rslot) {
                 rslot->rev = program_revision;
                 rslot->count = count;
@@ -620,14 +760,19 @@ ID3D11VertexShader *gpu_jit_get_vsh(ID3D11Device *device,
         }
         if (e->hash == h && e->ins_count == count && e->stream_mask == mask16 &&
             (words == 0 || memcmp(e->ins_copy, instructions, words * sizeof(uint32_t)) == 0)) {
+            LONG st = InterlockedCompareExchange(&e->state, 0, 0);
+            if (st == SHADER_STATE_COMPILING)
+                return NULL;
+            ID3D11VertexShader *vs = (ID3D11VertexShader *)InterlockedCompareExchangePointer(
+                (PVOID volatile *)&e->shader, NULL, NULL);
             s_vsh_hits++;
             if (rslot) {
                 rslot->rev = program_revision;
                 rslot->count = count;
                 rslot->mask16 = mask16;
-                rslot->shader = e->shader;
+                rslot->shader = vs;
             }
-            return e->shader;
+            return vs;
         }
     }
     return NULL;
@@ -639,25 +784,9 @@ ID3D11VertexShader *gpu_jit_get_vsh(ID3D11Device *device,
 
 enum { PS_CACHE_BUCKETS = 2048, PS_CACHE_MAX = 1024 };
 
-typedef struct {
-    uint32_t color_icw[8];
-    uint32_t alpha_icw[8];
-    uint32_t color_ocw[8];
-    uint32_t alpha_ocw[8];
-    uint32_t config[4];
-    uint32_t alpha_func; /* 0 = disabled, else 0x200..0x207 */
-} PsJitKey;
-
-typedef struct {
-    int used;
-    uint64_t hash;
-    PsJitKey key;
-    ID3D11PixelShader *shader;
-} PsCacheEntry;
-
 static PsCacheEntry s_ps_cache[PS_CACHE_BUCKETS];
 static unsigned s_ps_count = 0;
-static uint64_t s_ps_hits = 0, s_ps_misses = 0, s_ps_fails = 0;
+static uint64_t s_ps_hits = 0, s_ps_misses = 0;
 static int s_ps_jit_enabled = -1;
 
 static const char *PS_PREAMBLE =
@@ -690,7 +819,7 @@ static const char *PS_PREAMBLE =
 "    uint4 alpha_state;\n"
 "    float2 half_dim;\n"
 "    uint visibility_slot;\n"
-"    float pad;\n"
+"    uint clip_plane_mode;\n"
 "};\n"
 "struct RasterVertex {\n"
 "    float4 position : SV_POSITION;\n"
@@ -811,6 +940,18 @@ static ID3D11PixelShader *compile_ps_jit(ID3D11Device *device, const PsJitKey *k
                 ridx, s, s, s, s);
         } else if (mode == 4u) {
             sb_appendf(&sb, "    float4 r%u = clamp(v.tc%u, 0.0, 1.0);\n", ridx, s);
+        } else if (mode == 5u) {
+            sb_appendf(&sb,
+                "    {\n"
+                "        uint _cpm = (clip_plane_mode >> %uu) & 15u;\n"
+                "        if (((_cpm & 1u) ? (v.tc%u.x >= 0.0) : (v.tc%u.x < 0.0)) ||\n"
+                "            ((_cpm & 2u) ? (v.tc%u.y >= 0.0) : (v.tc%u.y < 0.0)) ||\n"
+                "            ((_cpm & 4u) ? (v.tc%u.z >= 0.0) : (v.tc%u.z < 0.0)) ||\n"
+                "            ((_cpm & 8u) ? (v.tc%u.w >= 0.0) : (v.tc%u.w < 0.0)))\n"
+                "            discard;\n"
+                "    }\n"
+                "    float4 r%u = float4(0.0, 0.0, 0.0, 0.0);\n",
+                s * 4u, s, s, s, s, s, s, s, s, ridx);
         } else if (mode >= 6u) {
             sb_appendf(&sb, "    float4 r%u = float4(0.0, 0.0, 0.0, 0.0);\n", ridx);
         } else {
@@ -1047,14 +1188,23 @@ ID3D11PixelShader *gpu_jit_get_ps(ID3D11Device *device,
             if (s_ps_count >= PS_CACHE_MAX)
                 return NULL;
             s_ps_misses++;
-            ID3D11PixelShader *ps = compile_ps_jit(device, &key, h);
-            if (!ps)
-                s_ps_fails++;
-            e->used = 1;
             e->hash = h;
             e->key = key;
-            e->shader = ps;
+            e->shader = NULL;
+            e->state = SHADER_STATE_COMPILING;
+            e->used = 1;
             s_ps_count++;
+
+            if (env_enabled_default_on("RECOMP_ASYNC_SHADERS", &s_async_shaders) &&
+                jit_enqueue(JIT_JOB_PS, device, NULL, e)) {
+                return NULL; /* Use uber-shader fallback until worker marks READY */
+            }
+
+            ID3D11PixelShader *ps = compile_ps_jit(device, &key, h);
+            if (!ps)
+                InterlockedIncrement64(&s_ps_fails);
+            InterlockedExchangePointer((PVOID volatile *)&e->shader, ps);
+            InterlockedExchange(&e->state, ps ? SHADER_STATE_READY : SHADER_STATE_FAILED);
             s_ps_mru_comb = *combiner;
             s_ps_mru_at_en = at_en;
             s_ps_mru_at_fn = at_fn;
@@ -1063,13 +1213,18 @@ ID3D11PixelShader *gpu_jit_get_ps(ID3D11Device *device,
             return ps;
         }
         if (e->hash == h && memcmp(&e->key, &key, sizeof key) == 0) {
+            LONG st = InterlockedCompareExchange(&e->state, 0, 0);
+            if (st == SHADER_STATE_COMPILING)
+                return NULL;
+            ID3D11PixelShader *ps = (ID3D11PixelShader *)InterlockedCompareExchangePointer(
+                (PVOID volatile *)&e->shader, NULL, NULL);
             s_ps_hits++;
             s_ps_mru_comb = *combiner;
             s_ps_mru_at_en = at_en;
             s_ps_mru_at_fn = at_fn;
-            s_ps_mru_shader = e->shader;
+            s_ps_mru_shader = ps;
             s_have_ps_mru = 1;
-            return e->shader;
+            return ps;
         }
     }
     return NULL;
@@ -1081,7 +1236,7 @@ ID3D11PixelShader *gpu_jit_get_ps(ID3D11Device *device,
 
 enum {
     SHADER_CACHE_MAGIC   = 0x434A4642u, /* "BFJC" */
-    SHADER_CACHE_VERSION = 1u,
+    SHADER_CACHE_VERSION = 2u,
     SHADER_KIND_VSH      = 1u,
     SHADER_KIND_PS       = 2u
 };
@@ -1101,6 +1256,18 @@ typedef struct {
 
 static int s_cache_inited = 0;
 static FILE *s_cache_file = NULL;
+static SRWLOCK s_cache_file_lock = SRWLOCK_INIT;
+static volatile LONG s_cache_dirty = 0;
+
+static void shader_cache_flush_locked(void)
+{
+    if (!InterlockedExchange(&s_cache_dirty, 0))
+        return;
+    AcquireSRWLockExclusive(&s_cache_file_lock);
+    if (s_cache_file)
+        fflush(s_cache_file);
+    ReleaseSRWLockExclusive(&s_cache_file_lock);
+}
 
 static int shader_cache_resolve_path(char *out, size_t out_sz)
 {
@@ -1146,6 +1313,7 @@ static void shader_cache_insert_vsh_loaded(ID3D11Device *device, uint64_t hash,
                 memcpy(copy, ins, words * sizeof(uint32_t));
             }
             e->used = 1;
+            e->state = SHADER_STATE_READY;
             e->hash = hash;
             e->ins_count = count;
             e->stream_mask = mask16;
@@ -1176,6 +1344,7 @@ static void shader_cache_insert_ps_loaded(ID3D11Device *device, uint64_t hash,
             if (FAILED(ID3D11Device_CreatePixelShader(device, dxbc, dxbc_bytes, NULL, &ps)) || !ps)
                 return;
             e->used = 1;
+            e->state = SHADER_STATE_READY;
             e->hash = hash;
             e->key = *key;
             e->shader = ps;
@@ -1273,38 +1442,51 @@ static void shader_cache_ensure_loaded(ID3D11Device *device)
 static void shader_cache_save_vsh(uint64_t hash, uint32_t ins_count, uint32_t stream_mask,
                                   const uint32_t *ins, const void *dxbc, uint32_t dxbc_bytes)
 {
-    if (!s_cache_file || !dxbc || !dxbc_bytes)
+    if (!dxbc || !dxbc_bytes)
         return;
-    uint32_t ins_bytes = ins_count * VSH_INST_STRIDE * (uint32_t)sizeof(uint32_t);
-    ShaderCacheRec rec = { SHADER_KIND_VSH, 8u + ins_bytes, dxbc_bytes, 0, hash };
-    uint32_t khdr[2] = { ins_count, stream_mask & 0xFFFFu };
-    fwrite(&rec, sizeof rec, 1, s_cache_file);
-    fwrite(khdr, sizeof khdr, 1, s_cache_file);
-    if (ins_bytes)
-        fwrite(ins, ins_bytes, 1, s_cache_file);
-    fwrite(dxbc, dxbc_bytes, 1, s_cache_file);
-    fflush(s_cache_file);
+    AcquireSRWLockExclusive(&s_cache_file_lock);
+    if (s_cache_file) {
+        uint32_t ins_bytes = ins_count * VSH_INST_STRIDE * (uint32_t)sizeof(uint32_t);
+        ShaderCacheRec rec = { SHADER_KIND_VSH, 8u + ins_bytes, dxbc_bytes, 0, hash };
+        uint32_t khdr[2] = { ins_count, stream_mask & 0xFFFFu };
+        fwrite(&rec, sizeof rec, 1, s_cache_file);
+        fwrite(khdr, sizeof khdr, 1, s_cache_file);
+        if (ins_bytes)
+            fwrite(ins, ins_bytes, 1, s_cache_file);
+        fwrite(dxbc, dxbc_bytes, 1, s_cache_file);
+        InterlockedExchange(&s_cache_dirty, 1);
+    }
+    ReleaseSRWLockExclusive(&s_cache_file_lock);
 }
 
 static void shader_cache_save_ps(uint64_t hash, const void *key, uint32_t key_bytes,
                                  const void *dxbc, uint32_t dxbc_bytes)
 {
-    if (!s_cache_file || !key || !dxbc || !dxbc_bytes)
+    if (!key || !dxbc || !dxbc_bytes)
         return;
-    ShaderCacheRec rec = { SHADER_KIND_PS, key_bytes, dxbc_bytes, 0, hash };
-    fwrite(&rec, sizeof rec, 1, s_cache_file);
-    fwrite(key, key_bytes, 1, s_cache_file);
-    fwrite(dxbc, dxbc_bytes, 1, s_cache_file);
-    fflush(s_cache_file);
+    AcquireSRWLockExclusive(&s_cache_file_lock);
+    if (s_cache_file) {
+        ShaderCacheRec rec = { SHADER_KIND_PS, key_bytes, dxbc_bytes, 0, hash };
+        fwrite(&rec, sizeof rec, 1, s_cache_file);
+        fwrite(key, key_bytes, 1, s_cache_file);
+        fwrite(dxbc, dxbc_bytes, 1, s_cache_file);
+        InterlockedExchange(&s_cache_dirty, 1);
+    }
+    ReleaseSRWLockExclusive(&s_cache_file_lock);
 }
 
 void gpu_jit_report_stats(void)
 {
     static uint64_t last_v_miss = 0, last_p_miss = 0;
     if (s_vsh_misses != last_v_miss || s_ps_misses != last_p_miss) {
-        fprintf(stderr, "[GPU-JIT] vsh=%u (hits=%llu misses=%llu fails=%llu) ps=%u (hits=%llu misses=%llu fails=%llu)\n",
-                s_vsh_count, (unsigned long long)s_vsh_hits, (unsigned long long)s_vsh_misses, (unsigned long long)s_vsh_fails,
-                s_ps_count, (unsigned long long)s_ps_hits, (unsigned long long)s_ps_misses, (unsigned long long)s_ps_fails);
+        AcquireSRWLockExclusive(&s_cache_file_lock);
+        if (s_cache_file)
+            fflush(s_cache_file);
+        ReleaseSRWLockExclusive(&s_cache_file_lock);
+        fprintf(stderr, "[GPU-JIT] vsh=%u (hits=%llu misses=%llu fails=%lld) ps=%u (hits=%llu misses=%llu fails=%lld) async=%d\n",
+                s_vsh_count, (unsigned long long)s_vsh_hits, (unsigned long long)s_vsh_misses, (long long)InterlockedCompareExchange64(&s_vsh_fails, 0, 0),
+                s_ps_count, (unsigned long long)s_ps_hits, (unsigned long long)s_ps_misses, (long long)InterlockedCompareExchange64(&s_ps_fails, 0, 0),
+                env_enabled_default_on("RECOMP_ASYNC_SHADERS", &s_async_shaders));
         last_v_miss = s_vsh_misses;
         last_p_miss = s_ps_misses;
     }
@@ -1312,11 +1494,32 @@ void gpu_jit_report_stats(void)
 
 void gpu_jit_shutdown(void)
 {
+    if (s_jit_worker) {
+        InterlockedExchange(&s_jit_stop, 1);
+        if (s_jit_wake_event)
+            SetEvent(s_jit_wake_event);
+        WaitForSingleObject(s_jit_worker, 5000);
+        CloseHandle(s_jit_worker);
+        s_jit_worker = NULL;
+    }
+    if (s_jit_wake_event) {
+        CloseHandle(s_jit_wake_event);
+        s_jit_wake_event = NULL;
+    }
+    AcquireSRWLockExclusive(&s_jit_q_lock);
+    s_jit_q_head = s_jit_q_tail = 0;
+    ReleaseSRWLockExclusive(&s_jit_q_lock);
+
+    AcquireSRWLockExclusive(&s_cache_file_lock);
     if (s_cache_file) {
+        fflush(s_cache_file);
         fclose(s_cache_file);
         s_cache_file = NULL;
     }
+    ReleaseSRWLockExclusive(&s_cache_file_lock);
     s_cache_inited = 0;
+    s_have_ps_mru = 0;
+    s_ps_mru_shader = NULL;
     for (unsigned i = 0; i < VSH_CACHE_BUCKETS; i++) {
         if (s_vsh_cache[i].used) {
             if (s_vsh_cache[i].shader)

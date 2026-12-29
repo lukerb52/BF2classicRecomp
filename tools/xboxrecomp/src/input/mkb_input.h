@@ -30,6 +30,7 @@
 
 #include <stdint.h>
 #include "xinput_xbox.h"
+#include "mkb_binds.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -38,8 +39,38 @@ extern "C" {
 /* True when the layer is enabled (RECOMP_MKB not "0"). Cheap; cached. */
 int mkb_enabled(void);
 
+/* True when the layer is enabled and not toggled off with F9. */
+int mkb_is_active(void);
+
+/* Menu-mode query callback registered by the game runtime (returns non-zero in menus). */
+typedef int (*mkb_menu_query_fn)(void);
+void mkb_set_menu_query(mkb_menu_query_fn fn);
+int  mkb_is_in_menu(void);
+
+/* Enable/query direct mouse-look injection (bypasses virtual stick + OHCI). */
+void mkb_set_direct_aim(int enabled);
+int  mkb_is_direct_aim(void);
+
 /* Dynamically update live mouse tuning parameters */
 void mkb_apply_live_config(double sens, double sens_x, double sens_y, double dz, int smooth, int invert_y, long full);
+
+/* Dynamically update live gameplay action keybindings */
+void mkb_apply_bindings(const int binds[MKB_ACT_COUNT]);
+
+/* Compute deadzone-compensated, sensitivity-scaled virtual stick aim vector. */
+void mkb_aim_compute(double ax, double ay, double sens, double dz, double acc,
+                     SHORT *out_x, SHORT *out_y);
+
+/* Compute uncapped, framerate-independent PC mouse look rates in BF2's [-16, +16] range. */
+void mkb_direct_aim_compute(double dx, double dy, double dt_sec,
+                            double sens, double sens_x, double sens_y,
+                            int invert_y, long full,
+                            float *out_yaw, float *out_pitch,
+                            double *io_rem_dx, double *io_rem_dy);
+
+/* Drain pending raw mouse deltas on the simulation tick for direct mouse look.
+ * Returns 1 when PC mouse mode should be active on InputBuffer, 0 otherwise. */
+int  mkb_consume_direct_aim(double dt_sec, float *out_yaw, float *out_pitch);
 
 /* Event-loop feed API (used by SDL2 on POSIX and RawInput on Windows). */
 void mkb_feed_mouse_delta(int dx, int dy);
@@ -50,6 +81,7 @@ void mkb_feed_focus(int focused);
 void mkb_keys_clear(void);
 void mkb_toggle_active(void);
 int  mkb_wants_relative_mouse(void);
+int  mkb_wants_custom_cursor(void);
 
 /*
  * Merge the mouse+keyboard virtual pad on top of *pState, in place.

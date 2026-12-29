@@ -45,9 +45,38 @@
 #ifndef _WIN32
 #include <limits.h>
 #include <strings.h>
+#include <time.h>
 #endif
 
 extern bool overlay_is_open(void);
+
+static mkb_menu_query_fn s_menu_query = NULL;
+
+void mkb_set_menu_query(mkb_menu_query_fn fn)
+{
+    s_menu_query = fn;
+}
+
+int mkb_is_in_menu(void)
+{
+    return s_menu_query ? (s_menu_query() != 0) : 0;
+}
+
+static double mkb_now_sec(void)
+{
+#ifdef _WIN32
+    static LARGE_INTEGER s_freq = {0};
+    LARGE_INTEGER now;
+    if (s_freq.QuadPart == 0)
+        QueryPerformanceFrequency(&s_freq);
+    QueryPerformanceCounter(&now);
+    return s_freq.QuadPart > 0 ? (double)now.QuadPart / (double)s_freq.QuadPart : 0.0;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+#endif
+}
 
 /* ---- configuration ----------------------------------------------------- */
 
@@ -63,7 +92,46 @@ typedef struct {
     int    swap_sticks; /* mouse aims with the left stick instead    */
 } MkbConfig;
 
-static MkbConfig s_cfg = { 1.0, 1.0, 1.0, 0.18, 1.0, 48, 0, 0, 0 };
+static MkbConfig s_cfg = { 1.0, 1.0, 1.0, 0.18, 1.0, 14, 0, 0, 0 };
+static int s_binds[MKB_ACT_COUNT];
+static int s_binds_inited = 0;
+
+static void mkb_ensure_binds_init(void)
+{
+    if (!s_binds_inited) {
+        mkb_bindings_defaults(s_binds);
+        s_binds_inited = 1;
+    }
+}
+
+void mkb_apply_bindings(const int binds[MKB_ACT_COUNT])
+{
+    int i;
+    if (!binds)
+        return;
+    mkb_ensure_binds_init();
+    for (i = 0; i < MKB_ACT_COUNT; i++) {
+        if (binds[i] > 0)
+            s_binds[i] = binds[i];
+    }
+}
+
+static volatile unsigned char s_vk_down[256];
+
+static int mkb_bind_is_down(int code, LONG btn)
+{
+    if (code <= 0)
+        return 0;
+    switch (code) {
+    case MKB_BIND_LMB: return (btn & 0x01) != 0;
+    case MKB_BIND_RMB: return (btn & 0x02) != 0;
+    case MKB_BIND_MMB: return (btn & 0x04) != 0;
+    case MKB_BIND_X1:  return (btn & 0x08) != 0;
+    case MKB_BIND_X2:  return (btn & 0x10) != 0;
+    default:
+        return ((unsigned)code < 256 && s_vk_down[code]) != 0;
+    }
+}
 
 void mkb_apply_live_config(double sens, double sens_x, double sens_y, double dz, int smooth, int invert_y, long full)
 {
@@ -202,6 +270,32 @@ static volatile unsigned char s_vk_down[256];
 static mkb_atomic_t s_active = 1;   /* F9 toggles this               */
 static mkb_atomic_t s_thread_up;
 static mkb_atomic_t s_has_focus = 1;
+static mkb_atomic_t s_direct_aim = 0;
+
+static double s_direct_rem_dx = 0.0;
+static double s_direct_rem_dy = 0.0;
+static double s_direct_filt_yaw = 0.0;
+static double s_direct_filt_pitch = 0.0;
+
+void mkb_set_direct_aim(int enabled)
+{
+    MKB_ATOMIC_XCHG(&s_direct_aim, enabled ? 1 : 0);
+}
+
+int mkb_is_direct_aim(void)
+{
+    return MKB_ATOMIC_LOAD(&s_direct_aim) != 0;
+}
+
+static void mkb_direct_reset_state(void)
+{
+    s_direct_rem_dx = 0.0;
+    s_direct_rem_dy = 0.0;
+    s_direct_filt_yaw = 0.0;
+    s_direct_filt_pitch = 0.0;
+}
+
+static int game_is_foreground(void);
 
 void mkb_feed_mouse_delta(int dx, int dy)
 {
@@ -233,7 +327,8 @@ void mkb_toggle_active(void)
 void mkb_feed_key(int xbox_vk, int down)
 {
     if (xbox_vk == XBOX_VK_F9) {
-        if (down && !s_vk_down[XBOX_VK_F9])
+        if (down && !s_vk_down[XBOX_VK_F9]
+            && MKB_ATOMIC_LOAD(&s_has_focus) != 0 && game_is_foreground())
             mkb_toggle_active();
     }
     if (xbox_vk > 0 && xbox_vk < 256)
@@ -247,6 +342,7 @@ void mkb_keys_clear(void)
     MKB_ATOMIC_XCHG(&s_dy, 0);
     MKB_ATOMIC_XCHG(&s_wheel, 0);
     MKB_ATOMIC_XCHG(&s_mouse_btn, 0);
+    mkb_direct_reset_state();
 }
 
 void mkb_feed_focus(int focused)
@@ -256,12 +352,24 @@ void mkb_feed_focus(int focused)
         mkb_keys_clear();
 }
 
+int mkb_is_active(void)
+{
+    return mkb_enabled() && MKB_ATOMIC_LOAD(&s_active) != 0;
+}
+
 int mkb_wants_relative_mouse(void)
 {
-    return mkb_enabled()
-        && MKB_ATOMIC_LOAD(&s_active) != 0
+    return mkb_is_active()
         && MKB_ATOMIC_LOAD(&s_has_focus) != 0
-        && !overlay_is_open();
+        && !overlay_is_open()
+        && !mkb_is_in_menu();
+}
+
+int mkb_wants_custom_cursor(void)
+{
+    return mkb_is_active()
+        && MKB_ATOMIC_LOAD(&s_has_focus) != 0
+        && (overlay_is_open() || mkb_is_in_menu());
 }
 
 #ifdef _WIN32
@@ -311,8 +419,27 @@ static void mkb_handle_raw(HRAWINPUT h)
     } else if (ri->header.dwType == RIM_TYPEKEYBOARD) {
         const RAWKEYBOARD *k = &ri->data.keyboard;
         UINT vk = k->VKey;
-        int down = (k->Message == WM_KEYDOWN || k->Message == WM_SYSKEYDOWN);
-        mkb_feed_key((int)vk, down);
+        int down;
+        if (vk == 255)
+            return;
+        down = !(k->Flags & RI_KEY_BREAK);
+        if (vk == VK_SHIFT) {
+            UINT side = MapVirtualKeyA(k->MakeCode, MAPVK_VSC_TO_VK_EX);
+            if (side != VK_LSHIFT && side != VK_RSHIFT)
+                side = VK_LSHIFT;
+            mkb_feed_key((int)side, down);
+            mkb_feed_key(VK_SHIFT, down);
+        } else if (vk == VK_CONTROL) {
+            UINT side = (k->Flags & RI_KEY_E0) ? VK_RCONTROL : VK_LCONTROL;
+            mkb_feed_key((int)side, down);
+            mkb_feed_key(VK_CONTROL, down);
+        } else if (vk == VK_MENU) {
+            UINT side = (k->Flags & RI_KEY_E0) ? VK_RMENU : VK_LMENU;
+            mkb_feed_key((int)side, down);
+            mkb_feed_key(VK_MENU, down);
+        } else {
+            mkb_feed_key((int)vk, down);
+        }
     }
 }
 
@@ -365,8 +492,8 @@ static DWORD WINAPI mkb_thread(LPVOID unused)
 
     MKB_ATOMIC_XCHG(&s_thread_up, 1);
     fprintf(stderr, "  [MKB] mouse+keyboard captured (F9 releases; "
-            "sens=%.2f dz=%.2f full=%ld)\n",
-            s_cfg.sens, s_cfg.dz, s_cfg.full);
+            "sens=%.2f dz=%.2f full=%ld direct=%d)\n",
+            s_cfg.sens, s_cfg.dz, s_cfg.full, (int)MKB_ATOMIC_LOAD(&s_direct_aim));
     fflush(stderr);
 
     while (GetMessageA(&msg, NULL, 0, 0) > 0) {
@@ -423,84 +550,165 @@ static int game_is_foreground(void)
     GetWindowThreadProcessId(fg, &pid);
     return pid == GetCurrentProcessId();
 }
-
-/* Hide and confine the pointer while captured. Aiming with raw deltas
- * does not move the pointer by itself, but Windows still moves it from
- * the same physical movement, so it would wander across the screen and
- * end up clicking other apps' title bars. */
-static int s_cursor_hidden = 0;
-static int s_cursor_clipped = 0;
-
-static void mkb_manage_cursor(int capture)
-{
-    HWND fg = GetForegroundWindow();
-    DWORD pid = 0;
-    if (fg)
-        GetWindowThreadProcessId(fg, &pid);
-    int is_fg = (fg && pid == GetCurrentProcessId());
-
-    if (capture && is_fg) {
-        RECT rc;
-        if (GetClientRect(fg, &rc)) {
-            POINT pt1 = { rc.left, rc.top };
-            POINT pt2 = { rc.right, rc.bottom };
-            ClientToScreen(fg, &pt1);
-            ClientToScreen(fg, &pt2);
-            RECT clip = { pt1.x, pt1.y, pt2.x, pt2.y };
-            ClipCursor(&clip);
-            s_cursor_clipped = 1;
-        }
-        if (!s_cursor_hidden) {
-            while (ShowCursor(FALSE) >= 0) {}
-            s_cursor_hidden = 1;
-        }
-    } else {
-        if (s_cursor_clipped) {
-            ClipCursor(NULL);
-            s_cursor_clipped = 0;
-        }
-        if (s_cursor_hidden) {
-            while (ShowCursor(TRUE) < 0) {}
-            s_cursor_hidden = 0;
-        }
-    }
-}
 #else
 static int game_is_foreground(void)
 {
     return MKB_ATOMIC_LOAD(&s_has_focus) != 0;
 }
-
-static void mkb_manage_cursor(int capture)
-{
-    (void)capture;
-}
 #endif
 
 /* Radial deadzone compensation: an input radius in [0..1] comes out as
  * [dz..1], so the smallest mouse correction still clears the title's
- * own deadzone, and the response stays linear above it. */
-static void mkb_aim_vector(double ax, double ay, SHORT *out_x, SHORT *out_y)
+ * own deadzone, and the response stays linear above it.
+ *
+ * Sensitivity scales the input deflection BEFORE deadzone mapping so low
+ * sensitivity still clears the deadzone floor without dropping micro-moves,
+ * and high sensitivity never inflates the deadzone itself. Direction is
+ * normalized by the unclamped vector length so diagonals stay isotropic. */
+void mkb_aim_compute(double ax, double ay, double sens, double dz, double acc,
+                     SHORT *out_x, SHORT *out_y)
 {
-    double r = sqrt(ax * ax + ay * ay);
-    double len, fx, fy;
-    long v;
+    double dir_r, r, curve, len, fx, fy;
+    long vx, vy;
 
-    if (r <= 0.00001) { *out_x = 0; *out_y = 0; return; }
-    if (r > 1.0) r = 1.0;
-    
-    double curve = (s_cfg.acc == 1.0) ? r : pow(r, s_cfg.acc);
-    len = s_cfg.dz + (1.0 - s_cfg.dz) * curve;
-    len *= s_cfg.sens;
+    ax *= sens;
+    ay *= sens;
+    dir_r = sqrt(ax * ax + ay * ay);
+    if (dir_r <= 0.00001) {
+        *out_x = 0;
+        *out_y = 0;
+        return;
+    }
+    r = dir_r > 1.0 ? 1.0 : dir_r;
+    curve = (acc == 1.0) ? r : pow(r, acc);
+    len = dz + (1.0 - dz) * curve;
     if (len > 1.0) len = 1.0;
-    
-    fx = (ax / r) * len;
-    fy = (ay / r) * len;
-    
-    v = (long)(fx * 32767.0);
-    *out_x = (SHORT)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
-    v = (long)(fy * 32767.0);
-    *out_y = (SHORT)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+
+    fx = (ax / dir_r) * len;
+    fy = (ay / dir_r) * len;
+
+    vx = (long)(fx * 32767.0);
+    vy = (long)(fy * 32767.0);
+    *out_x = (SHORT)(vx > 32767 ? 32767 : vx < -32768 ? -32768 : vx);
+    *out_y = (SHORT)(vy > 32767 ? 32767 : vy < -32768 ? -32768 : vy);
+}
+
+#define MKB_DIRECT_BASE_GAIN 0.000045
+#define MKB_DIRECT_MAX_AXIS  15.95
+#define MKB_DIRECT_MAX_REM   10000.0
+
+static double mkb_clamp_d(double v, double lo, double hi)
+{
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+void mkb_direct_aim_compute(double dx, double dy, double dt_sec,
+                            double sens, double sens_x, double sens_y,
+                            int invert_y, long full,
+                            float *out_yaw, float *out_pitch,
+                            double *io_rem_dx, double *io_rem_dy)
+{
+    double rem_x = io_rem_dx ? *io_rem_dx : 0.0;
+    double rem_y = io_rem_dy ? *io_rem_dy : 0.0;
+    double total_dx = dx + rem_x;
+    double total_dy = dy + rem_y;
+    double dt_eff, full_scale, gain_x, gain_y, sign_y;
+    double raw_yaw, raw_pitch, clamped_yaw, clamped_pitch;
+
+    if (!out_yaw || !out_pitch)
+        return;
+
+    if (dt_sec <= 0.00025) {
+        *out_yaw = 0.0f;
+        *out_pitch = 0.0f;
+        if (io_rem_dx) *io_rem_dx = mkb_clamp_d(total_dx, -MKB_DIRECT_MAX_REM, MKB_DIRECT_MAX_REM);
+        if (io_rem_dy) *io_rem_dy = mkb_clamp_d(total_dy, -MKB_DIRECT_MAX_REM, MKB_DIRECT_MAX_REM);
+        return;
+    }
+
+    dt_eff = dt_sec > 0.1 ? 0.1 : dt_sec;
+    full_scale = (full > 0) ? (14.0 / (double)full) : 1.0;
+    gain_x = MKB_DIRECT_BASE_GAIN * full_scale * sens * sens_x;
+    gain_y = MKB_DIRECT_BASE_GAIN * full_scale * sens * sens_y;
+    sign_y = invert_y ? 1.0 : -1.0;
+
+    raw_yaw = (total_dx * gain_x) / dt_eff;
+    raw_pitch = (total_dy * sign_y * gain_y) / dt_eff;
+
+    clamped_yaw = mkb_clamp_d(raw_yaw, -MKB_DIRECT_MAX_AXIS, MKB_DIRECT_MAX_AXIS);
+    clamped_pitch = mkb_clamp_d(raw_pitch, -MKB_DIRECT_MAX_AXIS, MKB_DIRECT_MAX_AXIS);
+
+    if (io_rem_dx) {
+        if (raw_yaw != clamped_yaw && gain_x > 1e-12)
+            *io_rem_dx = mkb_clamp_d(((raw_yaw - clamped_yaw) * dt_eff) / gain_x,
+                                     -MKB_DIRECT_MAX_REM, MKB_DIRECT_MAX_REM);
+        else
+            *io_rem_dx = 0.0;
+    }
+    if (io_rem_dy) {
+        if (raw_pitch != clamped_pitch && gain_y > 1e-12)
+            *io_rem_dy = mkb_clamp_d(((raw_pitch - clamped_pitch) * dt_eff) / (sign_y * gain_y),
+                                     -MKB_DIRECT_MAX_REM, MKB_DIRECT_MAX_REM);
+        else
+            *io_rem_dy = 0.0;
+    }
+
+    *out_yaw = (float)clamped_yaw;
+    *out_pitch = (float)clamped_pitch;
+}
+
+int mkb_consume_direct_aim(double dt_sec, float *out_yaw, float *out_pitch)
+{
+    LONG dx, dy;
+    float yaw = 0.0f, pitch = 0.0f;
+
+    if (out_yaw) *out_yaw = 0.0f;
+    if (out_pitch) *out_pitch = 0.0f;
+
+    if (!mkb_is_direct_aim() || !mkb_enabled()
+        || !MKB_ATOMIC_LOAD(&s_thread_up)
+        || !MKB_ATOMIC_LOAD(&s_active)
+        || !game_is_foreground()
+        || overlay_is_open()
+        || mkb_is_in_menu()) {
+        mkb_direct_reset_state();
+        if (mkb_is_direct_aim()) {
+            MKB_ATOMIC_XCHG(&s_dx, 0);
+            MKB_ATOMIC_XCHG(&s_dy, 0);
+        }
+        return 0;
+    }
+
+    if (dt_sec <= 0.00025)
+        return 1;
+
+    dx = MKB_ATOMIC_XCHG(&s_dx, 0);
+    dy = MKB_ATOMIC_XCHG(&s_dy, 0);
+
+    mkb_direct_aim_compute((double)dx, (double)dy, dt_sec,
+                           s_cfg.sens, s_cfg.sens_x, s_cfg.sens_y,
+                           s_cfg.invert_y, s_cfg.full,
+                           &yaw, &pitch,
+                           &s_direct_rem_dx, &s_direct_rem_dy);
+
+    if (s_cfg.smooth) {
+        double alpha = 0.65;
+        s_direct_filt_yaw = s_direct_filt_yaw * (1.0 - alpha) + (double)yaw * alpha;
+        s_direct_filt_pitch = s_direct_filt_pitch * (1.0 - alpha) + (double)pitch * alpha;
+        if (fabs(s_direct_filt_yaw) < 1e-4) s_direct_filt_yaw = 0.0;
+        if (fabs(s_direct_filt_pitch) < 1e-4) s_direct_filt_pitch = 0.0;
+        yaw = (float)s_direct_filt_yaw;
+        pitch = (float)s_direct_filt_pitch;
+    } else {
+        s_direct_filt_yaw = 0.0;
+        s_direct_filt_pitch = 0.0;
+    }
+
+    if (out_yaw) *out_yaw = yaw;
+    if (out_pitch) *out_pitch = pitch;
+    return 1;
 }
 
 #define MK_VK(k)  ((unsigned)(k) < 256 && s_vk_down[(k)])
@@ -510,53 +718,81 @@ int mkb_merge(DWORD dwPort, XBOX_INPUT_STATE *pState)
     SHORT aim_x = 0, aim_y = 0, mov_x = 0, mov_y = 0;
     WORD b = 0;
     BYTE analog[8];
-    LONG dx, dy, wheel, btn;
-    int any = 0, i;
+    LONG dx = 0, dy = 0, wheel, btn;
+    int any = 0, i, in_menu, direct;
+    double now;
     static DWORD packet;
+    static int s_last_in_menu = -1;
+    static int s_debug_on = -1;
+    static int s_wheel_dir = 0;
+    static double s_wheel_until_sec = 0.0;
+    static double s_filt_ax = 0.0, s_filt_ay = 0.0;
+    static int s_had_movement = 0;
+    static struct { double t; int dx, dy; } s_aim_hist[64];
+    static int s_aim_head = 0, s_aim_count = 0;
+    mkb_ensure_binds_init();
 
     if (!pState || dwPort != 0 || !mkb_enabled())
         return 0;
     if (!MKB_ATOMIC_LOAD(&s_thread_up))
         return 0;
 
-    if (!MKB_ATOMIC_LOAD(&s_active)) {
-        mkb_manage_cursor(0);
+    if (!MKB_ATOMIC_LOAD(&s_active))
         return 0;
-    }
 
     /* Foreground gate: while the user is elsewhere the mouse belongs to
      * whoever has it, and the game should read a pad at rest. */
     if (!game_is_foreground()) {
-        mkb_manage_cursor(0);
         MKB_ATOMIC_XCHG(&s_dx, 0);
         MKB_ATOMIC_XCHG(&s_dy, 0);
+        MKB_ATOMIC_XCHG(&s_wheel, 0);
         MKB_ATOMIC_XCHG(&s_mouse_btn, 0);
+        s_filt_ax = 0.0;
+        s_filt_ay = 0.0;
+        s_aim_count = 0;
+        mkb_direct_reset_state();
         return 0;
     }
 
     /* Overlay gate: when in-game overlay menu is active, free cursor and mute input */
     if (overlay_is_open()) {
-        mkb_manage_cursor(0);
         MKB_ATOMIC_XCHG(&s_dx, 0);
         MKB_ATOMIC_XCHG(&s_dy, 0);
+        MKB_ATOMIC_XCHG(&s_wheel, 0);
         MKB_ATOMIC_XCHG(&s_mouse_btn, 0);
+        s_filt_ax = 0.0;
+        s_filt_ay = 0.0;
+        s_aim_count = 0;
+        mkb_direct_reset_state();
         return 0;
     }
-    mkb_manage_cursor(1);
 
-    dx    = MKB_ATOMIC_XCHG(&s_dx, 0);
-    dy    = MKB_ATOMIC_XCHG(&s_dy, 0);
+    in_menu = mkb_is_in_menu();
+    direct = mkb_is_direct_aim();
+    if (s_debug_on < 0) {
+        const char *dbg = getenv("RECOMP_MKB_DEBUG");
+        s_debug_on = (dbg && *dbg && *dbg != '0');
+    }
+    if (s_debug_on && in_menu != s_last_in_menu) {
+        fprintf(stderr, "  [MKB] mode -> %s\n", in_menu ? "MENU" : "GAMEPLAY");
+        fflush(stderr);
+    }
+    s_last_in_menu = in_menu;
+
+    now   = mkb_now_sec();
+    if (in_menu || !direct) {
+        dx = MKB_ATOMIC_XCHG(&s_dx, 0);
+        dy = MKB_ATOMIC_XCHG(&s_dy, 0);
+    }
     wheel = MKB_ATOMIC_XCHG(&s_wheel, 0);
     btn   = MKB_ATOMIC_LOAD(&s_mouse_btn);
 
-    memset(analog, 0, sizeof analog);
+    if (wheel != 0) {
+        s_wheel_dir = (wheel > 0) ? 1 : -1;
+        s_wheel_until_sec = now + 0.055;
+    }
 
-    /* ---- mouse buttons, as the Xbox pad sees them ---- */
-    if (btn & 0x01) analog[XBOX_BUTTON_RTRIGGER] = 255;  /* fire      */
-    if (btn & 0x02) analog[XBOX_BUTTON_LTRIGGER] = 255;  /* ADS/aim   */
-    if (btn & 0x04) analog[XBOX_BUTTON_Y]        = 255;  /* M: cycle weapon */
-    if (btn & 0x08) analog[XBOX_BUTTON_WHITE]    = 255;  /* Mouse 4 (Thumb): grenade */
-    if (btn & 0x10) analog[XBOX_BUTTON_BLACK]    = 255;  /* Mouse 5 (Thumb): alt/melee */
+    memset(analog, 0, sizeof analog);
 
     /* ---- keyboard: WASD movement ---- */
     {
@@ -575,56 +811,147 @@ int mkb_merge(DWORD dwPort, XBOX_INPUT_STATE *pState)
         }
     }
 
-    /* ---- mouse: aim ---- */
-    static double s_filt_ax = 0.0, s_filt_ay = 0.0;
-    if (dx || dy) {
-        double ax = ((double)dx / (double)s_cfg.full) * s_cfg.sens_x;
-        double ay = -((double)dy / (double)s_cfg.full) * s_cfg.sens_y;
-        if (s_cfg.invert_y) ay = -ay;
-        if (s_cfg.smooth) {
-            double alpha = 0.65;
-            s_filt_ax = s_filt_ax * (1.0 - alpha) + ax * alpha;
-            s_filt_ay = s_filt_ay * (1.0 - alpha) + ay * alpha;
-            ax = s_filt_ax;
-            ay = s_filt_ay;
-        }
-        mkb_aim_vector(ax, ay, &aim_x, &aim_y);
-    } else {
+    if (in_menu) {
+        /* Menu mode: raw deltas stay discarded while the custom cursor moves
+         * in client coordinates. Mouse clicks act as native Accept/Back. */
+        dx = 0;
+        dy = 0;
+        aim_x = 0;
+        aim_y = 0;
+        s_aim_count = 0;
         s_filt_ax = 0.0;
         s_filt_ay = 0.0;
+        mkb_direct_reset_state();
+
+        if (btn & 0x01) analog[XBOX_BUTTON_A]        = 255;  /* Left Click: Accept/Select */
+        if (btn & 0x02) analog[XBOX_BUTTON_B]        = 255;  /* Right Click: Back/Cancel  */
+        if (btn & 0x04) analog[XBOX_BUTTON_Y]        = 255;  /* Middle Click              */
+        if (btn & 0x08) analog[XBOX_BUTTON_LTRIGGER] = 255;  /* Mouse 4: Prev tab/page    */
+        if (btn & 0x10) analog[XBOX_BUTTON_RTRIGGER] = 255;  /* Mouse 5: Next tab/page    */
+
+        if (now < s_wheel_until_sec) {
+            if (s_wheel_dir > 0)      b |= XBOX_GAMEPAD_DPAD_UP;
+            else if (s_wheel_dir < 0) b |= XBOX_GAMEPAD_DPAD_DOWN;
+        }
+        if (MK_VK(XBOX_VK_ESCAPE)) analog[XBOX_BUTTON_B] = 255; /* Esc = Back/Unpause */
+        if (MK_VK(XBOX_VK_RETURN)) b |= XBOX_GAMEPAD_START;     /* Enter = Start      */
+        if (MK_VK(XBOX_VK_SPACE))  analog[XBOX_BUTTON_A] = 255;
+        if (MK_VK('Z'))            analog[XBOX_BUTTON_A] = 255;
+        if (MK_VK(XBOX_VK_BACK))   analog[XBOX_BUTTON_B] = 255;
+        if (MK_VK('X'))            analog[XBOX_BUTTON_B] = 255;
+    } else {
+        if (direct) {
+            /* Direct mouse look drains raw deltas inside BF2's simulation tick
+             * (sub_0025A530 -> bf2_mkb_apply_direct_look). Keep virtual stick at zero. */
+            aim_x = 0;
+            aim_y = 0;
+            s_aim_count = 0;
+            s_filt_ax = 0.0;
+            s_filt_ay = 0.0;
+        } else {
+            /* Gameplay mode: 18 ms sliding-window velocity integrator so the 4 ms
+             * OHCI poll always delivers smooth, continuous deflection without
+             * dropping mouse motion between game frames. */
+            int sum_dx = 0, sum_dy = 0, k, kept = 0;
+
+            if (dx || dy) {
+                if (s_aim_count == 64) {
+                    /* Overwrite oldest entry */
+                    s_aim_hist[s_aim_head].t  = now;
+                    s_aim_hist[s_aim_head].dx = (int)dx;
+                    s_aim_hist[s_aim_head].dy = (int)dy;
+                    s_aim_head = (s_aim_head + 1) & 63;
+                } else {
+                    int slot = (s_aim_head + s_aim_count) & 63;
+                    s_aim_hist[slot].t  = now;
+                    s_aim_hist[slot].dx = (int)dx;
+                    s_aim_hist[slot].dy = (int)dy;
+                    s_aim_count++;
+                }
+            }
+
+            for (k = 0; k < s_aim_count; k++) {
+                int idx = (s_aim_head + k) & 63;
+                if ((now - s_aim_hist[idx].t) <= 0.018) {
+                    sum_dx += s_aim_hist[idx].dx;
+                    sum_dy += s_aim_hist[idx].dy;
+                    if (kept != k) {
+                        int dst = (s_aim_head + kept) & 63;
+                        s_aim_hist[dst] = s_aim_hist[idx];
+                    }
+                    kept++;
+                }
+            }
+            s_aim_count = kept;
+
+            if (sum_dx || sum_dy) {
+                double ax = ((double)sum_dx / (double)s_cfg.full) * s_cfg.sens_x;
+                double ay = -((double)sum_dy / (double)s_cfg.full) * s_cfg.sens_y;
+                if (s_cfg.invert_y) ay = -ay;
+                if (s_cfg.smooth) {
+                    double alpha = 0.65;
+                    s_filt_ax = s_filt_ax * (1.0 - alpha) + ax * alpha;
+                    s_filt_ay = s_filt_ay * (1.0 - alpha) + ay * alpha;
+                    ax = s_filt_ax;
+                    ay = s_filt_ay;
+                }
+                mkb_aim_compute(ax, ay, s_cfg.sens, s_cfg.dz, s_cfg.acc, &aim_x, &aim_y);
+            } else {
+                s_filt_ax = 0.0;
+                s_filt_ay = 0.0;
+                aim_x = 0;
+                aim_y = 0;
+            }
+        }
+
+        /* Rebindable Battlefront II Xbox controls:
+         *   RTrigger = Primary Fire (default LMB)
+         *   RThumb   = Zoom / ADS (default RMB)
+         *   LTrigger = Secondary Fire / Grenade (default Q, alt G / Mouse4)
+         *   A        = Jump (default SPACE)
+         *   LThumb   = Sprint (default LSHIFT)
+         *   B        = Crouch / Roll (default LCTRL, alt C / LALT)
+         *   X        = Reload (default R)
+         *   Y        = Enter Vehicle / Interact (default E)
+         *   White    = Switch Primary Weapon (default 1, alt 2 / Wheel Up)
+         *   Black    = Switch Secondary Weapon (default F, alt 3 / 4 / Mouse5 / Wheel Down)
+         *   Back     = Scoreboard / Map (default TAB, alt M) */
+        if (mkb_bind_is_down(s_binds[MKB_ACT_FIRE], btn))
+            analog[XBOX_BUTTON_RTRIGGER] = 255;
+        if (mkb_bind_is_down(s_binds[MKB_ACT_ZOOM], btn))
+            b |= XBOX_GAMEPAD_RIGHT_THUMB;
+        if (mkb_bind_is_down(s_binds[MKB_ACT_SEC_FIRE], btn) || MK_VK('G') || (btn & 0x08))
+            analog[XBOX_BUTTON_LTRIGGER] = 255;
+        if (mkb_bind_is_down(s_binds[MKB_ACT_JUMP], btn))
+            analog[XBOX_BUTTON_A] = 255;
+        if (mkb_bind_is_down(s_binds[MKB_ACT_SPRINT], btn))
+            b |= XBOX_GAMEPAD_LEFT_THUMB;
+        if (mkb_bind_is_down(s_binds[MKB_ACT_CROUCH], btn) || MK_VK('C') || MK_VK(XBOX_VK_LMENU))
+            analog[XBOX_BUTTON_B] = 255;
+        if (mkb_bind_is_down(s_binds[MKB_ACT_RELOAD], btn) ||
+            mkb_bind_is_down(s_binds[MKB_ACT_LOCK_ON], btn))
+            analog[XBOX_BUTTON_X] = 255;
+        if (mkb_bind_is_down(s_binds[MKB_ACT_INTERACT], btn))
+            analog[XBOX_BUTTON_Y] = 255;
+        if (mkb_bind_is_down(s_binds[MKB_ACT_SWITCH_PRIMARY], btn) || MK_VK('2') ||
+            (now < s_wheel_until_sec && s_wheel_dir > 0))
+            analog[XBOX_BUTTON_WHITE] = 255;
+        if (mkb_bind_is_down(s_binds[MKB_ACT_SWITCH_SECONDARY], btn) || MK_VK('3') || MK_VK('4') ||
+            (btn & 0x10) || (now < s_wheel_until_sec && s_wheel_dir < 0))
+            analog[XBOX_BUTTON_BLACK] = 255;
+        if (mkb_bind_is_down(s_binds[MKB_ACT_SCOREBOARD], btn) || MK_VK('M'))
+            b |= XBOX_GAMEPAD_BACK;
+
+        if (MK_VK(XBOX_VK_RETURN)) b |= XBOX_GAMEPAD_START;
+        if (MK_VK(XBOX_VK_ESCAPE)) b |= XBOX_GAMEPAD_START;
     }
 
-    /* ---- keyboard: buttons (PC FPS layout for Star Wars Battlefront II) ---- */
-    if (MK_VK(XBOX_VK_SPACE))    analog[XBOX_BUTTON_A]     = 255; /* use/jump / menu select */
-    if (MK_VK('E'))              analog[XBOX_BUTTON_X]     = 255; /* enter vehicle / action */
-    if (MK_VK('R'))              analog[XBOX_BUTTON_X]     = 255; /* reload    */
-    if (MK_VK('C'))              analog[XBOX_BUTTON_B]     = 255; /* crouch / roll */
-    if (MK_VK(XBOX_VK_LCONTROL)) analog[XBOX_BUTTON_B]     = 255; /* ctrl = crouch */
-    if (MK_VK(XBOX_VK_LMENU))    analog[XBOX_BUTTON_B]     = 255; /* alt = crouch / roll */
-    if (MK_VK(XBOX_VK_BACK))     analog[XBOX_BUTTON_B]     = 255; /* backspace = menu back */
-    if (MK_VK('Z'))              analog[XBOX_BUTTON_A]     = 255; /* Z = A button (menu select) */
-    if (MK_VK('X'))              analog[XBOX_BUTTON_B]     = 255; /* X = B button (menu back) */
-    if (MK_VK('Q'))              analog[XBOX_BUTTON_WHITE] = 255; /* grenade   */
-    if (MK_VK('F'))              analog[XBOX_BUTTON_BLACK] = 255; /* alt weapon / melee */
-    if (MK_VK('G'))              analog[XBOX_BUTTON_WHITE] = 255; /* grenade alt */
-    if (MK_VK('1') || MK_VK('2')) analog[XBOX_BUTTON_Y]    = 255; /* cycle weapon */
-    if (MK_VK('3'))              analog[XBOX_BUTTON_WHITE] = 255; /* special weapon */
-    if (MK_VK('4'))              analog[XBOX_BUTTON_BLACK] = 255; /* ability / mines */
-    if (MK_VK(XBOX_VK_RETURN))   b |= XBOX_GAMEPAD_START;         /* Enter = Start / pause */
-    if (MK_VK(XBOX_VK_ESCAPE))   b |= XBOX_GAMEPAD_START;         /* Esc = Pause */
-    if (MK_VK(XBOX_VK_TAB))      b |= XBOX_GAMEPAD_BACK;          /* Tab = Scoreboard / stats */
-    if (MK_VK('M'))              b |= XBOX_GAMEPAD_BACK;          /* M = Map / Command Post */
-    if (MK_VK(XBOX_VK_LSHIFT))   b |= XBOX_GAMEPAD_LEFT_THUMB;    /* sprint */
-    if (MK_VK('V'))              b |= XBOX_GAMEPAD_RIGHT_THUMB;   /* V = zoom / view switch */
-    if (MK_VK('T'))              b |= XBOX_GAMEPAD_DPAD_UP;       /* T = squad command */
+    /* ---- common navigation keys ---- */
+    if (MK_VK('T'))              b |= XBOX_GAMEPAD_DPAD_UP;
     if (MK_VK(XBOX_VK_UP))       b |= XBOX_GAMEPAD_DPAD_UP;
     if (MK_VK(XBOX_VK_DOWN))     b |= XBOX_GAMEPAD_DPAD_DOWN;
     if (MK_VK(XBOX_VK_LEFT))     b |= XBOX_GAMEPAD_DPAD_LEFT;
     if (MK_VK(XBOX_VK_RIGHT))    b |= XBOX_GAMEPAD_DPAD_RIGHT;
-
-    /* ---- wheel / middle button: cycle weapon ---- */
-    if (wheel || (btn & 0x04))
-        analog[XBOX_BUTTON_Y] = 255;
 
     /* ---- merge on top of whatever the host pad produced ---- */
     if (b)        { pState->Gamepad.wButtons |= b; any = 1; }
@@ -659,7 +986,6 @@ int mkb_merge(DWORD dwPort, XBOX_INPUT_STATE *pState)
     /* Edge detection: a title polling for changes ignores a state whose
      * packet number did not move. When motion stops, bump packet once more
      * so the title sees the sticks return to center. */
-    static int s_had_movement = 0;
     if (any || s_had_movement) {
         pState->dwPacketNumber = ++packet;
         s_had_movement = (aim_x != 0 || aim_y != 0 || mov_x != 0 || mov_y != 0);

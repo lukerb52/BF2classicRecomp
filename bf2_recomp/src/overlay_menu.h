@@ -31,6 +31,7 @@ void overlay_render_gl(uint32_t screen_w, uint32_t screen_h);
 /* Visibility and state controls */
 bool overlay_is_open(void);
 bool overlay_hud_visible(void);
+bool overlay_cursor_visible(void);
 void overlay_set_open(bool open);
 void overlay_toggle(void);
 
@@ -44,7 +45,11 @@ void overlay_activate(void);
 void overlay_next_tab(void);
 void overlay_prev_tab(void);
 void overlay_set_mouse_pos(int mouse_x, int mouse_y);
+void overlay_set_mouse_in_window(bool in_window);
+void overlay_set_mouse_button(bool down);
 void overlay_on_mouse_click(int mouse_x, int mouse_y, bool down);
+bool overlay_is_capturing_bind(void);
+bool overlay_on_bind_input(int code);
 
 #ifdef __cplusplus
 }

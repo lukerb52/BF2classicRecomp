@@ -670,6 +670,13 @@ int xnet_hle_init(void)
     return 0;
 }
 
+static volatile int32_t s_active_socket_count = 0;
+
+int xnet_hle_has_active_sockets(void)
+{
+    return s_active_socket_count > 0;
+}
+
 void xnet_hle_shutdown(void)
 {
     xnet_lock();
@@ -684,6 +691,7 @@ void xnet_hle_shutdown(void)
         memset(&g_xnet.sockets[i], 0, sizeof g_xnet.sockets[i]);
         g_xnet.sockets[i].native = INVALID_SOCKET;
     }
+    s_active_socket_count = 0;
     xnet_close_beacon_locked();
     memset(g_xnet.keys, 0, sizeof g_xnet.keys);
     memset(g_xnet.peers, 0, sizeof g_xnet.peers);
@@ -870,6 +878,7 @@ uint32_t xnet_hle_socket(int32_t af, int32_t type, int32_t protocol)
 
     memset(&g_xnet.sockets[slot], 0, sizeof g_xnet.sockets[slot]);
     g_xnet.sockets[slot].used = 1;
+    s_active_socket_count++;
     g_xnet.sockets[slot].native = ns;
     g_xnet.sockets[slot].af = af;
     g_xnet.sockets[slot].type = type;
@@ -893,6 +902,8 @@ int32_t xnet_hle_closesocket(uint32_t s)
     SOCKET ns = slot->native;
     memset(slot, 0, sizeof *slot);
     slot->native = INVALID_SOCKET;
+    if (s_active_socket_count > 0)
+        s_active_socket_count--;
     g_xnet.last_error = 0;
     xnet_unlock();
 
@@ -1660,6 +1671,7 @@ uint32_t xnet_hle_accept(uint32_t s, uint8_t *addr_sa, int32_t *addrlen)
         if (!g_xnet.sockets[i].used) {
             memset(&g_xnet.sockets[i], 0, sizeof g_xnet.sockets[i]);
             g_xnet.sockets[i].used = 1;
+            s_active_socket_count++;
             g_xnet.sockets[i].native = cs;
             g_xnet.sockets[i].af = AF_INET;
             g_xnet.sockets[i].type = SOCK_STREAM;

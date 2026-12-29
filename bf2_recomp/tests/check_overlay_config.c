@@ -9,12 +9,21 @@ void mkb_apply_live_config(double sens, double sens_x, double sens_y, double dz,
 {
     (void)sens; (void)sens_x; (void)sens_y; (void)dz; (void)smooth; (void)invert_y; (void)full;
 }
+static int s_test_applied_binds[MKB_ACT_COUNT];
+void mkb_apply_bindings(const int binds[MKB_ACT_COUNT])
+{
+    if (binds) memcpy(s_test_applied_binds, binds, sizeof(s_test_applied_binds));
+}
 void xbox_apu_set_volume(int percent) { (void)percent; }
 void xbox_apu_set_muted(int muted) { (void)muted; }
 static int s_test_hrtf = -1;
 static int s_test_occ = -1;
 void xbox_apu_set_hrtf(int enabled) { s_test_hrtf = enabled; }
 void gpu_world_set_occlusion_conservative(int enabled) { s_test_occ = enabled; }
+void gpu_world_apply_present_config(const char *aspect, int cas, int vsync, int show_fps, int fps_limit)
+{
+    (void)aspect; (void)cas; (void)vsync; (void)show_fps; (void)fps_limit;
+}
 #ifdef _WIN32
 void xbox_FramebufferWindowApplyDisplay(int mode, int client_w, int client_h)
 {
@@ -44,7 +53,7 @@ int main(void)
     assert(fabsf(cfg.deadzone - 0.18f) < 0.001f);
     assert(cfg.mouse_smoothing == 0);
     assert(cfg.mouse_invert_y == 0);
-    assert(cfg.mouse_full == 48);
+    assert(cfg.mouse_full == 14);
     assert(cfg.show_fps == 1);
     assert(cfg.audio_volume == 100);
     assert(cfg.audio_mute == 0);
@@ -52,6 +61,12 @@ int main(void)
     assert(cfg.audio_buffer_count == 8);
     assert(strcmp(cfg.player_name, "Trooper") == 0);
     assert(cfg.net_port_base == 0);
+    assert(cfg.binds[MKB_ACT_FIRE] == MKB_BIND_LMB);
+    assert(cfg.binds[MKB_ACT_ZOOM] == MKB_BIND_RMB);
+    assert(cfg.binds[MKB_ACT_SEC_FIRE] == 'Q');
+    assert(cfg.binds[MKB_ACT_RELOAD] == 'R');
+    assert(cfg.binds[MKB_ACT_LOCK_ON] == 'X');
+    assert(cfg.binds[MKB_ACT_INTERACT] == 'E');
     printf("  [PASS] overlay_config_defaults\n");
 
     /* 2. Round-trip Save and Load */
@@ -80,6 +95,8 @@ int main(void)
     snprintf(cfg.player_name, sizeof(cfg.player_name), "CommanderCody");
     snprintf(cfg.session_name, sizeof(cfg.session_name), "Geonosis LAN");
     cfg.net_port_base = 2000;
+    cfg.binds[MKB_ACT_ZOOM] = MKB_BIND_X1;
+    cfg.binds[MKB_ACT_INTERACT] = 'G';
 
     bool saved = overlay_config_save(&cfg, test_ini);
     assert(saved);
@@ -113,6 +130,10 @@ int main(void)
     assert(strcmp(loaded.player_name, "CommanderCody") == 0);
     assert(strcmp(loaded.session_name, "Geonosis LAN") == 0);
     assert(loaded.net_port_base == 2000);
+    assert(loaded.binds[MKB_ACT_ZOOM] == MKB_BIND_X1);
+    assert(loaded.binds[MKB_ACT_INTERACT] == 'G');
+    assert(loaded.binds[MKB_ACT_LOCK_ON] == 'X');
+    assert(loaded.binds[MKB_ACT_FIRE] == MKB_BIND_LMB);
     printf("  [PASS] overlay_config_save and overlay_config_load round-trip\n");
 
     /* 3. Clamping of extreme values */
@@ -156,6 +177,8 @@ int main(void)
     assert(s_test_occ == 1 && s_test_hrtf == 0);
     const char *env_pname = getenv("RECOMP_PLAYER_NAME");
     assert(env_pname && strcmp(env_pname, "CommanderCody") == 0);
+    assert(s_test_applied_binds[MKB_ACT_ZOOM] == MKB_BIND_X1);
+    assert(s_test_applied_binds[MKB_ACT_INTERACT] == 'G');
     printf("  [PASS] overlay_config_apply_to_runtime\n");
 
     remove(test_ini);

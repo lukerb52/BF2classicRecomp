@@ -80,6 +80,20 @@ int main(void)
     assert(batch.count > 4 * 6);
     printf("  [PASS] Holo-HUD primitives (grad, brackets, pill, sparkline, measure)\n");
 
+    /* 7. Triangle and custom Holo-HUD cursor rendering */
+    overlay_batch_clear(&batch);
+    overlay_draw_tri(&batch, 10.0f, 10.0f, 20.0f, 10.0f, 10.0f, 30.0f, cyan, cyan, cyan);
+    assert(batch.count == 3);
+    assert(batch.vertices[0].x == 10.0f && batch.vertices[0].y == 10.0f);
+
+    overlay_batch_clear(&batch);
+    overlay_draw_cursor(&batch, 320.0f, 240.0f, false, false);
+    assert(batch.count > 12);
+    overlay_batch_clear(&batch);
+    overlay_draw_cursor(&batch, 320.0f, 240.0f, true, true);
+    assert(batch.count > 18);
+    printf("  [PASS] overlay_draw_tri & overlay_draw_cursor\n");
+
     overlay_batch_free(&batch);
     assert(batch.vertices == NULL);
     assert(batch.count == 0);

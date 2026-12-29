@@ -363,6 +363,11 @@ void gpu_world_set_occlusion_conservative(int enabled)
     s_occ_mode = enabled ? 1 : 0;
 }
 
+void gpu_world_apply_present_config(const char *aspect, int cas, int vsync, int show_fps, int fps_limit)
+{
+    (void)aspect; (void)cas; (void)vsync; (void)show_fps; (void)fps_limit;
+}
+
 static int occlusion_conservative(void)
 {
     if (s_occ_mode < 0) {

@@ -17,7 +17,7 @@ cbuffer DrawInfo : register(b1) {
     uint4 alpha_state; // reference, compare function, enabled
     float2 half_dim; // half dimensions (e.g. 320, 240 or 32, 32)
     uint visibility_slot; // RECOMP_VISIBILITY_UAV: counter for this draw
-    float pad;            // keeps the HLSL constant block at 112 bytes
+    uint clip_plane_mode; // SET_SHADER_CLIP_PLANE_MODE (0x17F8), 4 bits per stage
 };
 
 /* Query-free visibility counting (RECOMP_VISIBILITY_UAV): each pixel that
@@ -99,9 +99,8 @@ float4 cube_sample(uint stage, float3 dir)
 float4 sample_stage(uint stage, float4 tc)
 {
     /* SHADER_STAGE_PROGRAM, five bits per stage: 0 none, 1 PROJECT2D,
-     * 2 PROJECT3D, 3 CUBEMAP, 4 passthru; anything 6 or above is a bump/dot
-     * mode the CPU evaluator reads as zero. 5 (clip plane) never reaches
-     * here: the executor keeps those batches on the CPU. Every branch matches
+     * 2 PROJECT3D, 3 CUBEMAP, 4 passthru, 5 clip plane; anything 6 or above
+     * is a bump/dot mode the CPU evaluator reads as zero. Every branch matches
      * rc_stage_fetch, so a batch moving to this path keeps its pixels. */
     uint mode = (config.y >> (5 * stage)) & 31u;
     if (!mode)
@@ -113,6 +112,15 @@ float4 sample_stage(uint stage, float4 tc)
     }
     if (mode == 4)
         return clamp(tc, 0.0, 1.0);
+    if (mode == 5) {
+        uint cpm = (clip_plane_mode >> (stage * 4u)) & 15u;
+        if (((cpm & 1u) ? (tc.x >= 0.0) : (tc.x < 0.0)) ||
+            ((cpm & 2u) ? (tc.y >= 0.0) : (tc.y < 0.0)) ||
+            ((cpm & 4u) ? (tc.z >= 0.0) : (tc.z < 0.0)) ||
+            ((cpm & 8u) ? (tc.w >= 0.0) : (tc.w < 0.0)))
+            discard;
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
     if (mode >= 6)
         return float4(0.0, 0.0, 0.0, 0.0);
     float4 scale = texture_scale[stage];
