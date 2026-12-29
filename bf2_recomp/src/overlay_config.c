@@ -2,6 +2,7 @@
 #  define _POSIX_C_SOURCE 200809L
 #endif
 #include "overlay_config.h"
+#include "display_mode.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,9 +31,8 @@ extern void xbox_apu_set_volume(int percent);
 extern void xbox_apu_set_muted(int muted);
 extern void xbox_apu_set_hrtf(int enabled);
 extern void gpu_world_set_occlusion_conservative(int enabled);
-#ifdef _WIN32
+/* Both presenters: fb_present.c (Windows) and fb_present_sdl.c. */
 extern void xbox_FramebufferWindowApplyDisplay(int mode, int client_w, int client_h);
-#endif
 
 void overlay_config_defaults(OverlayConfig *cfg)
 {
@@ -41,7 +41,7 @@ void overlay_config_defaults(OverlayConfig *cfg)
     cfg->fullscreen = 0;
     cfg->window_width = 1280;
     cfg->window_height = 720;
-    strncpy(cfg->aspect, "16:9", sizeof(cfg->aspect) - 1);
+    strncpy(cfg->aspect, "auto", sizeof(cfg->aspect) - 1);
     cfg->aspect[sizeof(cfg->aspect) - 1] = '\0';
     cfg->vsync = 0;
     cfg->fps_limit = 0;
@@ -83,7 +83,12 @@ static int clamp_i(int val, int min_v, int max_v)
 void overlay_config_clamp(OverlayConfig *cfg)
 {
     if (!cfg) return;
-    cfg->res_scale = clamp_i(cfg->res_scale, 1, 4);
+    cfg->res_scale = bf2_res_scale_clamp(cfg->res_scale);
+    /* "stretch", "fill", empty and unreadable ratios all draw for the
+     * window's shape now: say so. */
+    cfg->aspect[sizeof(cfg->aspect) - 1] = '\0';
+    if (bf2_aspect_is_auto(bf2_aspect_parse(cfg->aspect)))
+        snprintf(cfg->aspect, sizeof(cfg->aspect), "auto");
     cfg->fullscreen = clamp_i(cfg->fullscreen, 0, 2);
     cfg->window_width = clamp_i(cfg->window_width, 320, 7680);
     cfg->window_height = clamp_i(cfg->window_height, 240, 4320);
@@ -156,7 +161,7 @@ bool overlay_config_load(OverlayConfig *cfg, const char *ini_path)
             strncpy(cfg->aspect, val, sizeof(cfg->aspect) - 1);
             cfg->aspect[sizeof(cfg->aspect) - 1] = '\0';
         } else if (!strcmp(key, "res_scale")) {
-            cfg->res_scale = atoi(val);
+            cfg->res_scale = (!strcmp(val, "native") || !strcmp(val, "auto")) ? 0 : atoi(val);
         } else if (!strcmp(key, "fullscreen")) {
             cfg->fullscreen = atoi(val);
         } else if (!strcmp(key, "window_width")) {
@@ -463,11 +468,11 @@ void overlay_config_apply_to_runtime(const OverlayConfig *cfg)
     snprintf(buf, sizeof(buf), "%d", cfg->window_height);
     OVERLAY_SETENV("RECOMP_WINDOW_HEIGHT", buf);
 
-#ifdef _WIN32
     xbox_FramebufferWindowApplyDisplay(cfg->fullscreen, cfg->window_width, cfg->window_height);
-#endif
 
     OVERLAY_SETENV("RECOMP_ASPECT", cfg->aspect);
+    /* The renderer picks both up between frames: no restart. */
+    bf2_display_set(cfg->res_scale, cfg->aspect);
 
     snprintf(buf, sizeof(buf), "%d", cfg->vsync);
     OVERLAY_SETENV("RECOMP_PRESENT_VSYNC", buf);

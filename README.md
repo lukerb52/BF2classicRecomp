@@ -11,7 +11,7 @@ extracted files from your own Xbox disc.
 | Platform | Current status |
 | --- | --- |
 | [Windows](docs/BUILD.md#windows) | D3D11 rendering, XInput, mouse and keyboard, and an in-game settings overlay. Local testing reached full offline match completion. |
-| [Native Linux x86-64](docs/BUILD.md#native-linux-preview) | Playable OpenGL 4.3 Core build (1×–4× internal resolution, CAS, 4-tab overlay, mouse/keyboard + controller, SDL2 audio) with a `RECOMP_GPU_WORLD=0` software fallback. Portable Ubuntu 24.04 (`glibc 2.38+`) build verified on CachyOS across offline Coruscant through Awards, profile saves, System Link LAN, and Direct IP (`-connect`). Cross-machine physical LAN and Bazzite hardware remain to be tested. |
+| [Native Linux x86-64](docs/BUILD.md#native-linux-preview) | Playable OpenGL 4.3 Core build (true widescreen at any aspect, native or 1×–8× internal resolution up to 4K/5K changeable in-game, CAS, 4-tab overlay, mouse/keyboard + controller, SDL2 audio) with a `RECOMP_GPU_WORLD=0` software fallback. Portable Ubuntu 24.04 (`glibc 2.38+`) build verified on CachyOS across offline Coruscant through Awards, profile saves, System Link LAN, and Direct IP (`-connect`). Cross-machine physical LAN and Bazzite hardware remain to be tested. |
 | [Steam Proton or Wine](docs/BUILD.md#proton-or-wine) | Runs the Windows executable. Wine/DXVK reached offline combat in a local smoke test. Startup crashes and freezes reported on Bazzite remain open. |
 
 ## Get started

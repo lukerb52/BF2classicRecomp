@@ -110,7 +110,9 @@ VIDEO_SRCS := \
 APP_SRCS := \
 	src/main.c \
 	src/cmdline_parser.c \
+	src/display_mode.c \
 	src/recomp_manual.c \
+	src/widescreen.c \
 	src/xnet_hle.c \
 	src/xnet_hle_guest.c \
 	src/overlay_config.c \
@@ -130,6 +132,7 @@ GEN_OBJS     := $(patsubst %.c,$(BUILD_DIR)/obj/gen/%.o,$(GEN_SRCS))
 
 TEST_BINS := \
 	$(BUILD_DIR)/tests/check_cli_args \
+	$(BUILD_DIR)/tests/check_display_mode \
 	$(BUILD_DIR)/tests/check_xnet_hle \
 	$(BUILD_DIR)/tests/check_overlay_config \
 	$(BUILD_DIR)/tests/check_overlay_draw \
@@ -190,11 +193,15 @@ $(BUILD_DIR)/tests/check_cli_args: tests/check_cli_args.c src/cmdline_parser.c
 	@mkdir -p $(dir $@)
 	$(CC) -std=c11 $(OPT) -Wall -Wextra -Isrc $^ -o $@
 
+$(BUILD_DIR)/tests/check_display_mode: tests/check_display_mode.c src/display_mode.c src/widescreen.c
+	@mkdir -p $(dir $@)
+	$(CC) -std=gnu11 $(OPT) -Wall -Wextra -Isrc -Isrc/recomp/gen $^ -lm -o $@
+
 $(BUILD_DIR)/tests/check_xnet_hle: tests/check_xnet_hle.c src/xnet_hle.c
 	@mkdir -p $(dir $@)
 	$(CC) -std=c11 $(OPT) -Wall -Wextra -Isrc $^ -lpthread -o $@
 
-$(BUILD_DIR)/tests/check_overlay_config: tests/check_overlay_config.c src/overlay_config.c
+$(BUILD_DIR)/tests/check_overlay_config: tests/check_overlay_config.c src/overlay_config.c src/display_mode.c
 	@mkdir -p $(dir $@)
 	$(CC) -std=c11 $(OPT) -Wall -Wextra -Isrc $^ -lm -o $@
 
@@ -202,7 +209,7 @@ $(BUILD_DIR)/tests/check_overlay_draw: tests/check_overlay_draw.c src/overlay_dr
 	@mkdir -p $(dir $@)
 	$(CC) -std=c11 $(OPT) -Wall -Wextra -Isrc $^ -lm -o $@
 
-$(BUILD_DIR)/tests/check_overlay_widgets: tests/check_overlay_widgets.c src/overlay_menu.c src/overlay_draw.c src/overlay_config.c src/gpu_shader_jit_gl.c
+$(BUILD_DIR)/tests/check_overlay_widgets: tests/check_overlay_widgets.c src/overlay_menu.c src/overlay_draw.c src/overlay_config.c src/display_mode.c src/gpu_shader_jit_gl.c
 	@mkdir -p $(dir $@)
 	$(CC) -std=gnu11 $(OPT) -Wall -Wextra $(INC_DIRS) $(PKG_CFLAGS) $^ -o $@ $(PKG_LIBS) -lm
 

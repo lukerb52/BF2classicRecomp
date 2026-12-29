@@ -49,7 +49,7 @@ pub struct RecompConfig {
 impl Default for RecompConfig {
     fn default() -> Self {
         Self {
-            aspect: "16:9".to_string(),
+            aspect: "auto".to_string(),
             res_scale: 2,
             window_scale: 2,
             fullscreen: 0,
@@ -89,8 +89,8 @@ impl Default for RecompConfig {
 
 impl RecompConfig {
     pub fn sanitize(&mut self) {
-        if self.res_scale < 1 { self.res_scale = 1; }
-        if self.res_scale > 4 { self.res_scale = 4; }
+        // 0 = native (window), 1 = original 640x480, 2..8 = 2x..8x (6 = 4K at 16:9).
+        if self.res_scale > 8 { self.res_scale = 8; }
 
         if self.window_scale < 1 { self.window_scale = 1; }
         if self.window_scale > 4 { self.window_scale = 4; }
@@ -137,7 +137,10 @@ impl RecompConfig {
 
         if let Some(graphics) = ini.section(Some("Graphics")) {
             if let Some(v) = graphics.get("aspect") { config.aspect = v.to_string(); }
-            if let Some(v) = graphics.get("res_scale") { if let Ok(n) = v.parse() { config.res_scale = n; } }
+            if let Some(v) = graphics.get("res_scale") {
+                if v.trim().eq_ignore_ascii_case("native") { config.res_scale = 0; }
+                else if let Ok(n) = v.trim().parse() { config.res_scale = n; }
+            }
             if let Some(v) = graphics.get("window_scale") { if let Ok(n) = v.parse() { config.window_scale = n; } }
             if let Some(v) = graphics.get("fullscreen") { if let Ok(n) = v.parse() { config.fullscreen = n; } }
             if let Some(v) = graphics.get("anisotropy") { if let Ok(n) = v.parse() { config.anisotropy = n; } }

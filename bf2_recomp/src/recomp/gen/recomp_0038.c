@@ -1255,6 +1255,9 @@ loc_002C0A4B: ;
  * CC: cdecl, 0 params, returns int_or_void
  * Frame: fpo_leaf
  */
+/* Hand-patched: the view ratio follows the host's aspect (widescreen.c). */
+extern uint32_t bf2_widescreen_view_ratio_bits(void);
+
 void sub_002C0A70(void)
 {
     uint32_t ebp = 0;
@@ -1396,12 +1399,12 @@ loc_002C0B36: ;
     if (TEST_Z(_fa, _fb)) goto loc_002C0B57; /* je: equal / zero */
 
 loc_002C0B46: ;
-    MEM32(0xB6BEB8) = 0x3F100000;
+    MEM32(0xB6BEB8) = bf2_widescreen_view_ratio_bits(); /* was 0x3F100000 (9/16) */
     edx = 0x10;
     goto loc_002C0B61;
 
 loc_002C0B57: ;
-    MEM32(0xB6BEB8) = 0x3F400000;
+    MEM32(0xB6BEB8) = bf2_widescreen_view_ratio_bits(); /* was 0x3F400000 (3/4) */
 
 loc_002C0B61: ;
     _fa = (uint32_t)(edi) & 0xFFFFFFFFu; _fb = (uint32_t)(ebx) & 0xFFFFFFFFu;
@@ -21036,6 +21039,9 @@ loc_002C8C05: ;
  * CC: cdecl, 1 params, returns int_or_void
  * Frame: standard_frame
  */
+/* Hand-patched: the widescreen HUD factor follows the host's aspect (widescreen.c). */
+extern uint32_t bf2_widescreen_hud_scale_bits(void);
+
 void sub_002C8C20(void)
 {
     uint32_t ebp = 0;
@@ -21251,7 +21257,7 @@ loc_002C8DD4: ;
     _fa = (uint32_t)(LO8(eax)) & 0xFFu; _fb = (uint32_t)(1) & 0xFFu;
     _fas = (int32_t)(int8_t)(_fa); _fbs = (int32_t)(int8_t)(_fb); /* test LO8(eax), 1 (8-bit) */
     _cf = 0; /* nothing borrows from zero */
-    MEM32(0x4AC520) = 0x3F400000;
+    MEM32(0x4AC520) = bf2_widescreen_hud_scale_bits(); /* was 0x3F400000 (3/4) */
     if (TEST_NZ(_fa, _fb)) goto loc_002C8DEC; /* jne: not equal / not zero */
 
 loc_002C8DE2: ;

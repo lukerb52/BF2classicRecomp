@@ -15,12 +15,10 @@ static int s_test_hrtf = -1;
 static int s_test_occ = -1;
 void xbox_apu_set_hrtf(int enabled) { s_test_hrtf = enabled; }
 void gpu_world_set_occlusion_conservative(int enabled) { s_test_occ = enabled; }
-#ifdef _WIN32
 void xbox_FramebufferWindowApplyDisplay(int mode, int client_w, int client_h)
 {
     (void)mode; (void)client_w; (void)client_h;
 }
-#endif
 
 int main(void)
 {
@@ -33,7 +31,7 @@ int main(void)
     assert(cfg.fullscreen == 0);
     assert(cfg.window_width == 1280);
     assert(cfg.window_height == 720);
-    assert(strcmp(cfg.aspect, "16:9") == 0);
+    assert(strcmp(cfg.aspect, "auto") == 0);
     assert(cfg.vsync == 0);
     assert(cfg.fps_limit == 0);
     assert(cfg.cas == 1);
@@ -127,7 +125,7 @@ int main(void)
     loaded.audio_buffer_count = 99;
     loaded.net_port_base = -500;
     overlay_config_clamp(&loaded);
-    assert(loaded.res_scale == 4);
+    assert(loaded.res_scale == 8);
     assert(loaded.fullscreen == 2);
     assert(loaded.window_width == 320);
     assert(loaded.window_height == 4320);
@@ -137,7 +135,31 @@ int main(void)
     assert(loaded.audio_volume == 100);
     assert(loaded.audio_buffer_count == 16);
     assert(loaded.net_port_base == 0);
+    loaded.res_scale = -2;
+    snprintf(loaded.aspect, sizeof(loaded.aspect), "stretch");
+    overlay_config_clamp(&loaded);
+    assert(loaded.res_scale == 0);                       /* native */
+    assert(strcmp(loaded.aspect, "auto") == 0);          /* stretch now fills undistorted */
+    snprintf(loaded.aspect, sizeof(loaded.aspect), "21:9");
+    overlay_config_clamp(&loaded);
+    assert(strcmp(loaded.aspect, "21:9") == 0);
     printf("  [PASS] overlay_config_clamp\n");
+
+    /* 3b. "native" in the INI is resolution 0 */
+    {
+        const char *native_ini = "test_overlay_native.ini";
+        FILE *nf = fopen(native_ini, "w");
+        assert(nf);
+        fputs("[Graphics]\nres_scale=native\naspect=fill\n", nf);
+        fclose(nf);
+        OverlayConfig n;
+        overlay_config_defaults(&n);
+        assert(overlay_config_load(&n, native_ini));
+        assert(n.res_scale == 0);
+        assert(strcmp(n.aspect, "auto") == 0);
+        remove(native_ini);
+    }
+    printf("  [PASS] native resolution and aspect aliases\n");
 
     /* 4. Apply to runtime & environment */
     overlay_config_apply_to_runtime(&cfg);

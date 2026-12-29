@@ -22,6 +22,7 @@
 #include "gpu_world.h"
 #include "gpu_shader_jit_gl.h"
 #include "overlay_menu.h"
+#include "display_mode.h"
 #include "nv2a_world_backend.h"
 #include "nv2a_backend.h"
 #include "nv2a_vsh_interp.h"
@@ -218,6 +219,10 @@ static struct {
     DepthSurface depth[DEPTH_SLOTS];
     GLuint resolve_tex;
     GLuint resolve_fbo;
+    /* Guest-sized depth: depth uploads and readbacks of a scaled surface go
+     * through it with a nearest blit, so neither costs more at 4K. */
+    GLuint depth_resolve_tex;
+    GLuint depth_resolve_fbo;
     GLuint snapshot_tex;
     GLuint snapshot_fbo;
     uint32_t snapshot_w, snapshot_h;
@@ -268,6 +273,16 @@ static struct {
     uint64_t uploads;
     uint64_t reports;
     uint32_t draws_in_frame;
+
+    /* The picture's aspect and the host size of the title's 640x480 surface
+     * (display_mode.h). A new mode is adopted between frames: at once for a
+     * settings change, after the window has held a new size for a moment. */
+    Bf2DisplayMode mode;
+    int mode_valid;
+    Bf2DisplayMode mode_pending;
+    int64_t mode_pending_ns;
+    uint32_t mode_generation;
+    uint32_t max_dim;
 } world;
 
 static double   s_live_fps = 0.0;
@@ -281,32 +296,60 @@ static int64_t world_ticks_ns(void)
     return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
-static uint32_t world_res_scale(void)
+static void world_window_size(uint32_t *w, uint32_t *h)
 {
-    static int s_scale = -1;
-    if (s_scale < 0) {
-        const char *e = getenv("RECOMP_RES_SCALE");
-        int s = (e && *e) ? atoi(e) : 2;
-        if (s < 1) s = 1;
-        if (s > 4) s = 4;
-        s_scale = s;
+    uint32_t ww = 0, wh = 0;
+    xbox_FramebufferWindowGetDrawableSize(&ww, &wh);
+    *w = ww ? ww : WIDTH;
+    *h = wh ? wh : HEIGHT;
+}
+
+/* The mode the first surfaces are created in. */
+static const Bf2DisplayMode *world_mode(void)
+{
+    if (!world.mode_valid) {
+        uint32_t ww, wh;
+        world_window_size(&ww, &wh);
+        world.mode_generation = bf2_display_generation();
+        bf2_display_mode(ww, wh, world.max_dim, &world.mode);
+        world.mode_valid = 1;
+        bf2_display_publish(&world.mode);
     }
-    return (uint32_t)s_scale;
+    return &world.mode;
 }
 
-static uint32_t surface_scale(uint32_t width, uint32_t height)
+/* Host size of a guest surface: the title's 640x480 surface follows the
+ * display mode, every other surface keeps its own size. */
+static void surface_dims(uint32_t width, uint32_t height, uint32_t *out_w, uint32_t *out_h)
 {
-    return (width == WIDTH && height == HEIGHT) ? world_res_scale() : 1u;
+    if (width == WIDTH && height == HEIGHT) {
+        const Bf2DisplayMode *m = world_mode();
+        *out_w = m->render_w;
+        *out_h = m->render_h;
+    } else {
+        *out_w = width;
+        *out_h = height;
+    }
 }
 
+/* A guest-pixel extent on a surface of surf_dim pixels, in host pixels. */
+static uint32_t scale_dim(uint32_t dim, uint32_t surf_dim, uint32_t tex_dim)
+{
+    if (!surf_dim || surf_dim == tex_dim)
+        return dim;
+    return (uint32_t)(((uint64_t)dim * tex_dim + surf_dim / 2u) / surf_dim);
+}
+
+/* Samples on the scaled surface, in the guest pixels a report counts. */
 static uint32_t normalize_vis_pixels(uint32_t pixels)
 {
-    uint32_t sc = world_res_scale();
-    if (sc > 1u && pixels > 0u) {
-        uint32_t area = sc * sc;
-        pixels = (pixels + area - 1u) / area;
-    }
-    return pixels;
+    const Bf2DisplayMode *m = world_mode();
+    uint64_t host = (uint64_t)m->render_w * m->render_h;
+    uint64_t guest = (uint64_t)WIDTH * HEIGHT;
+    if (!pixels || host == guest || !host)
+        return pixels;
+    uint32_t out = (uint32_t)(((uint64_t)pixels * guest + host / 2u) / host);
+    return out ? out : 1u;
 }
 
 void gpu_world_get_telemetry(double *out_fps, double *out_frame_ms,
@@ -315,7 +358,7 @@ void gpu_world_get_telemetry(double *out_fps, double *out_frame_ms,
 {
     if (out_fps) *out_fps = s_live_fps;
     if (out_frame_ms) *out_frame_ms = s_live_frame_ms;
-    if (out_res_scale) *out_res_scale = world_res_scale();
+    if (out_res_scale) *out_res_scale = (uint32_t)world.mode.res_scale;
     if (out_draws_in_frame) *out_draws_in_frame = s_last_draws_in_frame;
     if (out_total_draws) *out_total_draws = world.draws;
 }
@@ -1088,6 +1131,16 @@ static int init_world(void)
     world.has_s3tc = epoxy_has_gl_extension("GL_EXT_texture_compression_s3tc");
     world.has_aniso = epoxy_has_gl_extension("GL_EXT_texture_filter_anisotropic");
     world.has_copy_image = epoxy_has_gl_extension("GL_ARB_copy_image") || epoxy_gl_version() >= 43;
+    {
+        GLint max_tex = 0, max_fb_w = 0, max_fb_h = 0;
+        glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_tex);
+        glGetIntegerv(GL_MAX_FRAMEBUFFER_WIDTH, &max_fb_w);
+        glGetIntegerv(GL_MAX_FRAMEBUFFER_HEIGHT, &max_fb_h);
+        GLint lim = max_tex;
+        if (max_fb_w > 0 && max_fb_w < lim) lim = max_fb_w;
+        if (max_fb_h > 0 && max_fb_h < lim) lim = max_fb_h;
+        world.max_dim = lim > 0 ? (uint32_t)lim : 0u;
+    }
 
     if (world.has_clip_control)
         glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
@@ -1230,16 +1283,30 @@ static int init_world(void)
 
     world.upload_tex = make_gl_tex2d_rgba8(WIDTH, HEIGHT, NULL);
 
+    glGenTextures(1, &world.depth_resolve_tex);
+    glActiveTexture(texture_upload_unit);
+    glBindTexture(GL_TEXTURE_2D, world.depth_resolve_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH32F_STENCIL8, WIDTH, HEIGHT, 0,
+                 GL_DEPTH_STENCIL, GL_FLOAT_32_UNSIGNED_INT_24_8_REV, NULL);
+    glGenFramebuffers(1, &world.depth_resolve_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, world.depth_resolve_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D,
+                           world.depth_resolve_tex, 0);
+
     if (!overlay_init_gl())
         fprintf(stderr, "[GL-WORLD] Could not initialize the settings overlay\n");
     xbox_FramebufferWindowDirectActive(1);
     reset_gl_caches();
 
-    uint32_t sc = world_res_scale();
-    fprintf(stderr, "[GL-WORLD] Initialized OpenGL %d.%d (%s), HD %ux (%ux%u), clip_ctrl=%d s3tc=%d aniso=%d\n",
+    const Bf2DisplayMode *m = world_mode();
+    fprintf(stderr, "[GL-WORLD] Initialized OpenGL %d.%d (%s), internal %ux%u at %u:%u (res_scale %d, max %u), clip_ctrl=%d s3tc=%d aniso=%d\n",
             epoxy_gl_version() / 10, epoxy_gl_version() % 10,
             (const char *)glGetString(GL_RENDERER),
-            sc, WIDTH * sc, HEIGHT * sc,
+            m->render_w, m->render_h, (unsigned)m->aspect.w, (unsigned)m->aspect.h,
+            m->res_scale, world.max_dim,
             world.has_clip_control, world.has_s3tc, world.has_aniso);
     return 1;
 }
@@ -1274,8 +1341,9 @@ static ColorSurface *bind_color(uint32_t *host, uint32_t width, uint32_t height)
         free_slot = 0;
     }
     ColorSurface *s = &world.color[free_slot];
-    uint32_t sc = surface_scale(width, height);
-    uint32_t tex_w = width * sc, tex_h = height * sc;
+    uint32_t tex_w, tex_h;
+    surface_dims(width, height, &tex_w, &tex_h);
+    const int scaled = (tex_w != width || tex_h != height);
     if (!s->tex || s->tex_w != tex_w || s->tex_h != tex_h) {
         delete_framebuffer(s->fbo);
         delete_texture(s->tex);
@@ -1290,7 +1358,7 @@ static ColorSurface *bind_color(uint32_t *host, uint32_t width, uint32_t height)
     s->height = height;
     s->pitch = width * 4u;
     glActiveTexture(texture_upload_unit);
-    if (sc == 1u) {
+    if (!scaled) {
         glBindTexture(GL_TEXTURE_2D, s->tex);
         glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)width, (GLsizei)height,
@@ -1343,8 +1411,10 @@ static DepthSurface *bind_depth(float *host, uint8_t *stencil, uint32_t stride,
         s = &world.depth[0];
     }
 
-    uint32_t sc = surface_scale(width, height);
-    uint32_t tex_w = width * sc, tex_h = height * sc;
+    uint32_t tex_w, tex_h;
+    surface_dims(width, height, &tex_w, &tex_h);
+    /* Only the title's 640x480 surface is ever scaled (surface_dims). */
+    const int scaled = (tex_w != width || tex_h != height);
     if (!s->tex || s->tex_w != tex_w || s->tex_h != tex_h) {
         delete_framebuffer(s->fbo);
         if (s->tex) {
@@ -1373,7 +1443,7 @@ static DepthSurface *bind_depth(float *host, uint8_t *stencil, uint32_t stride,
     s->width = width;
     s->height = height;
 
-    int all_clear = (sc > 1u);
+    int all_clear = scaled;
     if (all_clear) {
         for (uint32_t y = 0; y < height && all_clear; y++) {
             for (uint32_t x = 0; x < width; x++) {
@@ -1393,7 +1463,7 @@ static DepthSurface *bind_depth(float *host, uint8_t *stencil, uint32_t stride,
         glStencilMask(0xFFu);
         glClearBufferfi(GL_DEPTH_STENCIL, 0, 1.0f, 0);
     } else {
-        size_t need = (size_t)tex_w * tex_h;
+        size_t need = (size_t)width * height;
         if (need > world.depth_scratch_cap) {
             DepthPixel *p = (DepthPixel *)realloc(world.depth_scratch, need * sizeof *p);
             if (!p) return NULL;
@@ -1405,22 +1475,26 @@ static DepthSurface *bind_depth(float *host, uint8_t *stencil, uint32_t stride,
                 const unsigned cell = y * stride + x;
                 float z = host[cell] * (1.0f / 33554432.0f);
                 DepthPixel px = {z >= 1.0f ? 1.0f : z, stencil ? stencil[cell] : 0u};
-                if (sc == 1u) {
-                    world.depth_scratch[(size_t)y * width + x] = px;
-                } else {
-                    for (uint32_t dy = 0; dy < sc; dy++) {
-                        DepthPixel *row = world.depth_scratch + (size_t)(y * sc + dy) * tex_w + x * sc;
-                        for (uint32_t dx = 0; dx < sc; dx++)
-                            row[dx] = px;
-                    }
-                }
+                world.depth_scratch[(size_t)y * width + x] = px;
             }
         }
         glActiveTexture(texture_upload_unit);
-        glBindTexture(GL_TEXTURE_2D, s->tex);
+        glBindTexture(GL_TEXTURE_2D, scaled ? world.depth_resolve_tex : s->tex);
         glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)tex_w, (GLsizei)tex_h,
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)width, (GLsizei)height,
                         GL_DEPTH_STENCIL, GL_FLOAT_32_UNSIGNED_INT_24_8_REV, world.depth_scratch);
+        if (scaled) {
+            /* Enlarged by a nearest blit: each guest pixel covers its own
+             * block of the host surface, at any ratio, at no CPU cost. */
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, world.depth_resolve_fbo);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s->fbo);
+            glDisable(GL_SCISSOR_TEST);
+            glBlitFramebuffer(0, 0, (GLint)width, (GLint)height,
+                              0, 0, (GLint)tex_w, (GLint)tex_h,
+                              GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, GL_NEAREST);
+            glEnable(GL_SCISSOR_TEST);
+            world.bound_fbo = (GLuint)-1;
+        }
     }
     s->host = host;
     s->stencil = stencil;
@@ -1479,9 +1553,13 @@ static void sync_world(const Nv2aWorldRegion *regions, unsigned count,
                 glBindFramebuffer(GL_READ_FRAMEBUFFER, s->fbo);
                 glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s->tex, 0);
                 glBindFramebuffer(GL_DRAW_FRAMEBUFFER, world.resolve_fbo);
+                /* Blits honour the scissor, which the last draw may have left on
+                 * a corner of the surface. */
+                glDisable(GL_SCISSOR_TEST);
                 glBlitFramebuffer(0, 0, (GLint)s->tex_w, (GLint)s->tex_h,
                                   0, 0, (GLint)WIDTH, (GLint)HEIGHT,
                                   GL_COLOR_BUFFER_BIT, GL_LINEAR);
+                glEnable(GL_SCISSOR_TEST);
                 read_fbo = world.resolve_fbo;
             }
             glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
@@ -1503,23 +1581,35 @@ static void sync_world(const Nv2aWorldRegion *regions, unsigned count,
         uint32_t sh = s->height ? s->height : HEIGHT;
         if (s->dirty) {
             did_sync = 1;
-            size_t need = (size_t)s->tex_w * s->tex_h;
+            size_t need = (size_t)sw * sh;
             if (need > world.depth_scratch_cap) {
                 DepthPixel *p = (DepthPixel *)realloc(world.depth_scratch, need * sizeof *p);
                 if (p) { world.depth_scratch = p; world.depth_scratch_cap = need; }
             }
             if (world.depth_scratch && world.depth_scratch_cap >= need) {
-                uint32_t sx = s->tex_w / sw, sy = s->tex_h / sh;
-                glBindFramebuffer(GL_READ_FRAMEBUFFER, s->fbo);
+                GLuint read_fbo = s->fbo;
+                if ((s->tex_w != sw || s->tex_h != sh) && sw == WIDTH && sh == HEIGHT) {
+                    /* Shrunk on the GPU, each guest pixel taking the sample
+                     * nearest its centre, so only 640x480 crosses the bus. */
+                    glBindFramebuffer(GL_READ_FRAMEBUFFER, s->fbo);
+                    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, world.depth_resolve_fbo);
+                    glDisable(GL_SCISSOR_TEST);
+                    glBlitFramebuffer(0, 0, (GLint)s->tex_w, (GLint)s->tex_h,
+                                      0, 0, (GLint)sw, (GLint)sh,
+                                      GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, GL_NEAREST);
+                    glEnable(GL_SCISSOR_TEST);
+                    read_fbo = world.depth_resolve_fbo;
+                }
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
                 glPixelStorei(GL_PACK_ALIGNMENT, 4);
-                glReadPixels(0, 0, (GLsizei)s->tex_w, (GLsizei)s->tex_h,
+                glReadPixels(0, 0, (GLsizei)sw, (GLsizei)sh,
                              GL_DEPTH_STENCIL, GL_FLOAT_32_UNSIGNED_INT_24_8_REV,
                              world.depth_scratch);
                 for (uint32_t y = 0; y < sh; y++) {
-                    const DepthPixel *row = world.depth_scratch + (size_t)(y * sy) * s->tex_w;
+                    const DepthPixel *row = world.depth_scratch + (size_t)y * sw;
                     for (uint32_t x = 0; x < sw; x++) {
                         unsigned cell = y * s->stride + x;
-                        const DepthPixel *px = &row[x * sx];
+                        const DepthPixel *px = &row[x];
                         s->host[cell] = px->depth >= 1.0f ? 3.4e38f : px->depth * 33554432.0f;
                         if (s->stencil)
                             s->stencil[cell] = (uint8_t)(px->stencil & 0xFFu);
@@ -1579,9 +1669,11 @@ static GLuint texture_for(const Nv2aWorldTexture *t, ColorSurface *target, int *
                 glBindFramebuffer(GL_READ_FRAMEBUFFER, s->fbo);
                 glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s->tex, 0);
                 glBindFramebuffer(GL_DRAW_FRAMEBUFFER, world.snapshot_fbo);
+                glDisable(GL_SCISSOR_TEST);
                 glBlitFramebuffer(0, 0, (GLint)snap_w, (GLint)snap_h,
                                   0, 0, (GLint)snap_w, (GLint)snap_h,
                                   GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                glEnable(GL_SCISSOR_TEST);
                 world.bound_fbo = (GLuint)-1;
             }
             *snapshot = 1;
@@ -2066,10 +2158,11 @@ static int clear_color(uint32_t *target, uint32_t argb, uint32_t mask,
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glClearBufferfv(GL_COLOR, 0, value);
     } else {
-        uint32_t sc = surface_scale(surf_w, surf_h);
-        glScissor(0, 0, (GLsizei)(width * sc), (GLsizei)(height * sc));
-        world.bound_sc_w = width * sc;
-        world.bound_sc_h = height * sc;
+        uint32_t sc_w = scale_dim(width, surf_w, surface->tex_w);
+        uint32_t sc_h = scale_dim(height, surf_h, surface->tex_h);
+        glScissor(0, 0, (GLsizei)sc_w, (GLsizei)sc_h);
+        world.bound_sc_w = sc_w;
+        world.bound_sc_h = sc_h;
         glColorMask((mask & 0x00010000u) ? GL_TRUE : GL_FALSE,
                     (mask & 0x00000100u) ? GL_TRUE : GL_FALSE,
                     (mask & 0x00000001u) ? GL_TRUE : GL_FALSE,
@@ -2330,10 +2423,13 @@ static int draw_world(const Nv2aWorldDraw *draw)
 
     bind_targets(color, depth);
     apply_render_state(s, draw->depth);
-    uint32_t sc = surface_scale(surf_w, surf_h);
-    glScissor(0, 0, (GLsizei)(dw * sc), (GLsizei)(dh * sc));
-    world.bound_sc_w = dw * sc;
-    world.bound_sc_h = dh * sc;
+    {
+        uint32_t sc_w = scale_dim(dw, surf_w, color->tex_w);
+        uint32_t sc_h = scale_dim(dh, surf_h, color->tex_h);
+        glScissor(0, 0, (GLsizei)sc_w, (GLsizei)sc_h);
+        world.bound_sc_w = sc_w;
+        world.bound_sc_h = sc_h;
+    }
 
     uint32_t base = upload_world_vertices(draw->vertices, draw->vertex_count);
     bind_program(prog);
@@ -2476,10 +2572,13 @@ static int draw_world_program(const Nv2aWorldDrawProgram *draw)
 
     bind_targets(color, depth);
     apply_render_state(s, draw->depth);
-    uint32_t sc = surface_scale(surf_w, surf_h);
-    glScissor(0, 0, (GLsizei)(dw * sc), (GLsizei)(dh * sc));
-    world.bound_sc_w = dw * sc;
-    world.bound_sc_h = dh * sc;
+    {
+        uint32_t sc_w = scale_dim(dw, surf_w, color->tex_w);
+        uint32_t sc_h = scale_dim(dh, surf_h, color->tex_h);
+        glScissor(0, 0, (GLsizei)sc_w, (GLsizei)sc_h);
+        world.bound_sc_w = sc_w;
+        world.bound_sc_h = sc_h;
+    }
 
     bind_program(prog);
     glBindVertexArray(world.empty_vao);
@@ -2509,41 +2608,51 @@ static int draw_world_program(const Nv2aWorldDrawProgram *draw)
  * Presentation, Aspect Ratio Viewport, CAS, Screenshots, Overlay & Telemetry
  * ============================================================================ */
 
-static void compute_aspect_viewport(uint32_t win_w, uint32_t win_h,
-                                    int *vx, int *vy, int *vw, int *vh)
+/* After the swap: adopt the mode the settings and the window now ask for.
+ * A settings change applies at once. A new window size waits until it has
+ * held for a quarter of a second, so dragging a window edge does not rebuild
+ * the surfaces every frame. */
+static void world_mode_update(uint32_t win_w, uint32_t win_h)
 {
-    const char *a = getenv("RECOMP_ASPECT");
-    double target = 4.0 / 3.0;
-    if (a && *a) {
-        if (!strcmp(a, "stretch") || !strcmp(a, "fill") || !strcmp(a, "full")) {
-            *vx = 0; *vy = 0; *vw = (int)win_w; *vh = (int)win_h;
+    const Bf2DisplayMode *cur = world_mode();
+    uint32_t gen = bf2_display_generation();
+    Bf2DisplayMode want;
+    bf2_display_mode(win_w, win_h, world.max_dim, &want);
+
+    if (want.render_w == cur->render_w && want.render_h == cur->render_h) {
+        /* The same surfaces: only where the picture sits, or the aspect of
+         * a surface that keeps its size (the original 640x480). */
+        world.mode_generation = gen;
+        world.mode_pending_ns = 0;
+        if (memcmp(&want, cur, sizeof want) != 0) {
+            world.mode = want;
+            bf2_display_publish(&world.mode);
+        }
+        return;
+    }
+    if (gen == world.mode_generation) {
+        int64_t now = world_ticks_ns();
+        if (!world.mode_pending_ns || memcmp(&want, &world.mode_pending, sizeof want) != 0) {
+            world.mode_pending = want;
+            world.mode_pending_ns = now;
             return;
         }
-        if (!strcmp(a, "16:9") || !strcmp(a, "widescreen") || !strcmp(a, "16/9")) target = 16.0 / 9.0;
-        else if (!strcmp(a, "16:10") || !strcmp(a, "16/10")) target = 16.0 / 10.0;
-        else if (!strcmp(a, "21:9") || !strcmp(a, "21/9") || !strcmp(a, "ultrawide")) target = 21.0 / 9.0;
-        else if (!strcmp(a, "32:9") || !strcmp(a, "32/9") || !strcmp(a, "superultrawide")) target = 32.0 / 9.0;
-        else if (!strcmp(a, "4:3") || !strcmp(a, "4/3")) target = 4.0 / 3.0;
-    } else {
-        target = 16.0 / 9.0;
+        if (now - world.mode_pending_ns < 250000000LL)
+            return;
     }
 
-    double win_aspect = (double)win_w / (double)(win_h ? win_h : 1u);
-    if (fabs(win_aspect - target) < 0.01) {
-        *vx = 0; *vy = 0; *vw = (int)win_w; *vh = (int)win_h;
-    } else if (win_aspect > target) {
-        int w = (int)((double)win_h * target + 0.5);
-        *vx = ((int)win_w - w) / 2;
-        *vy = 0;
-        *vw = w;
-        *vh = (int)win_h;
-    } else {
-        int h = (int)((double)win_w / target + 0.5);
-        *vx = 0;
-        *vy = ((int)win_h - h) / 2;
-        *vw = (int)win_w;
-        *vh = h;
-    }
+    /* Reports still pending were counted at the old size. Then every
+     * resident surface goes back to guest memory and is dropped; the next
+     * draws rebuild them at the new size from that copy. */
+    flush_visibility_reports(NV2A_FLUSH_SRC_INTERNAL);
+    sync_world(NULL, 0, NULL, 1);
+    world.mode = want;
+    world.mode_generation = gen;
+    world.mode_pending_ns = 0;
+    bf2_display_publish(&world.mode);
+    fprintf(stderr, "[GL-WORLD] internal %ux%u at %u:%u (res_scale %d) in a %ux%u window\n",
+            want.render_w, want.render_h, (unsigned)want.aspect.w, (unsigned)want.aspect.h,
+            want.res_scale, win_w, win_h);
 }
 
 static void write_bmp_bottom_up_bgra(const char *path, uint32_t w, uint32_t h, const uint8_t *bgra)
@@ -2648,7 +2757,7 @@ static int present_world(const void *target, uint32_t pitch)
         return 0;
 
     uint32_t win_w = WIDTH, win_h = HEIGHT;
-    xbox_FramebufferWindowGetDrawableSize(&win_w, &win_h);
+    world_window_size(&win_w, &win_h);
 
     const char *vsync_env = getenv("RECOMP_PRESENT_VSYNC");
     int want_vsync = (vsync_env && *vsync_env && vsync_env[0] != '0') ? 1 : 0;
@@ -2669,8 +2778,9 @@ static int present_world(const void *target, uint32_t pitch)
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
 
-    int vx = 0, vy = 0, vw = (int)win_w, vh = (int)win_h;
-    compute_aspect_viewport(win_w, win_h, &vx, &vy, &vw, &vh);
+    /* The picture at its own aspect, centred: the whole window for "auto". */
+    int32_t vx = 0, vy = 0, vw = (int32_t)win_w, vh = (int32_t)win_h;
+    bf2_fit_viewport(world_mode()->aspect, win_w, win_h, &vx, &vy, &vw, &vh);
     glViewport(vx, vy, vw, vh);
     glScissor(vx, vy, vw, vh);
     world.bound_vp_w = world.bound_vp_h = 0;
@@ -2697,6 +2807,7 @@ static int present_world(const void *target, uint32_t pitch)
     maybe_capture_screenshot(win_w, win_h, f12);
 
     SDL_GL_SwapWindow(world.win);
+    world_mode_update(win_w, win_h);
 
     /* Update live FPS telemetry + title bar */
     static uint32_t s_fps_frames = 0;
@@ -2720,9 +2831,10 @@ static int present_world(const void *target, uint32_t pitch)
             base_title = "Star Wars: Battlefront II - Native PC Recomp";
         if (show_fps) {
             char title[256];
-            snprintf(title, sizeof title, "%s  |  %.1f FPS (%.2f ms)  |  %ux (%ux%u)  |  %u draws",
+            const Bf2DisplayMode *m = world_mode();
+            snprintf(title, sizeof title, "%s  |  %.1f FPS (%.2f ms)  |  %ux%u %u:%u  |  %u draws",
                      base_title, s_live_fps, s_live_frame_ms,
-                     world_res_scale(), WIDTH * world_res_scale(), HEIGHT * world_res_scale(),
+                     m->render_w, m->render_h, (unsigned)m->aspect.w, (unsigned)m->aspect.h,
                      s_last_draws_in_frame);
             xbox_FramebufferWindowSetTitleText(title);
         } else {

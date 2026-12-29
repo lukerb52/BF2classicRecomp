@@ -86,12 +86,24 @@ DISPLAY_MODE_LABELS = {
     2: "Maximized",
 }
 
-ASPECT_CHOICES = ["16:9", "4:3", "16:10", "21:9", "32:9", "stretch"]
+ASPECT_CHOICES = ["auto", "16:9", "16:10", "21:9", "32:9", "4:3"]
+# res_scale values and their labels (16:9 sizes; 0 renders at the window's own size).
+RES_SCALE_CHOICES = [
+    (0, "Native (window)"),
+    (1, "1x (640x480)"),
+    (2, "2x (1280x720 HD)"),
+    (3, "3x (1920x1080 FHD)"),
+    (4, "4x (2560x1440 QHD)"),
+    (5, "5x (3200x1800)"),
+    (6, "6x (3840x2160 4K)"),
+    (7, "7x (4480x2520)"),
+    (8, "8x (5120x2880 5K)"),
+]
 FPS_CAP_CHOICES = [0, 30, 60, 90, 120, 144, 240]
 AUDIO_BUF_CHOICES = [4, 8, 12, 16]
 
 DEFAULT_INI_VALUES = {
-    "aspect": "16:9",
+    "aspect": "auto",
     "res_scale": 2,
     "fullscreen": 0,
     "window_width": 1280,
@@ -511,7 +523,7 @@ def recommend_settings(hw):
             "fullscreen": 1,
             "window_width": win_w,
             "window_height": win_h,
-            "aspect": "16:9",
+            "aspect": "auto",
             "anisotropy": 8,
             "cas": 1,
             "occlusion_mode": "exact",
@@ -532,7 +544,7 @@ def recommend_settings(hw):
             "fullscreen": 1,
             "window_width": win_w,
             "window_height": win_h,
-            "aspect": "16:9",
+            "aspect": "auto",
             "anisotropy": 16,
             "cas": 1,
             "occlusion_mode": "exact",
@@ -553,7 +565,7 @@ def recommend_settings(hw):
             "fullscreen": 1,
             "window_width": win_w,
             "window_height": win_h,
-            "aspect": "16:9",
+            "aspect": "auto",
             "anisotropy": 16,
             "cas": 1,
             "occlusion_mode": "exact",
@@ -574,7 +586,7 @@ def recommend_settings(hw):
             "fullscreen": 1,
             "window_width": win_w,
             "window_height": win_h,
-            "aspect": "16:9",
+            "aspect": "auto",
             "anisotropy": 16,
             "cas": 1,
             "occlusion_mode": "exact",
@@ -587,15 +599,18 @@ def recommend_settings(hw):
         }
     else:
         tier = "ULTRA"
-        label = "Ultra (1440p QHD / 4x)"
-        reason = "Maximum 2560x1440 QHD (16:9) / 2560x1920 (4:3) fidelity for flagship GPUs."
+        four_k = screen_h >= 2160
+        label = "Ultra (4K / 6x)" if four_k else "Ultra (1440p QHD / 4x)"
+        reason = ("Native-class 3840x2160 4K (16:9) rendering for flagship GPUs on 4K displays."
+                  if four_k else
+                  "Maximum 2560x1440 QHD (16:9) / 2560x1920 (4:3) fidelity for flagship GPUs.")
         win_w, win_h = _pick_window_size(1920, 1080, screen_w, screen_h)
         settings = {
-            "res_scale": 4,
+            "res_scale": 6 if four_k else 4,
             "fullscreen": 1,
             "window_width": win_w,
             "window_height": win_h,
-            "aspect": "16:9",
+            "aspect": "auto",
             "anisotropy": 16,
             "cas": 1,
             "occlusion_mode": "exact",
@@ -1260,7 +1275,7 @@ def player_setup(install, quick_launch=False, auto_update=True):
     grid.columnconfigure(1, weight=1)
     grid.columnconfigure(3, weight=1)
 
-    res_choices = ["1x (640x480)", "2x (1280x720 HD)", "3x (1920x1080 FHD)", "4x (2560x1440 QHD)"]
+    res_choices = [label for (_, label) in RES_SCALE_CHOICES]
     mode_choices = [DISPLAY_MODE_LABELS[0], DISPLAY_MODE_LABELS[1], DISPLAY_MODE_LABELS[2]]
     win_choices = [f"{w}x{h}" for (w, h) in WINDOW_SIZE_PRESETS]
     occ_choices = ["Fast (60 FPS)", "Exact (GPU)"]
@@ -1280,15 +1295,15 @@ def player_setup(install, quick_launch=False, auto_update=True):
     hud_var = tk.BooleanVar()
 
     def apply_dict_to_vars(vals):
-        rs = max(1, min(4, int(vals.get("res_scale", 2))))
-        res_var.set(res_choices[rs - 1])
+        rs = max(0, min(8, int(vals.get("res_scale", 2))))
+        res_var.set(dict(RES_SCALE_CHOICES)[rs])
         fm = max(0, min(2, int(vals.get("fullscreen", 0))))
         mode_var.set(DISPLAY_MODE_LABELS[fm])
         ww, wh = int(vals.get("window_width", 1280)), int(vals.get("window_height", 720))
         wstr = f"{ww}x{wh}"
         win_var.set(wstr if wstr in win_choices else "1280x720")
-        asp = str(vals.get("aspect", "16:9"))
-        aspect_var.set(asp if asp in ASPECT_CHOICES else "16:9")
+        asp = str(vals.get("aspect", "auto"))
+        aspect_var.set(asp if asp in ASPECT_CHOICES else "auto")
         occ_var.set("Fast (60 FPS)" if str(vals.get("occlusion_mode", "exact")).lower() in ("conservative", "1") else "Exact (GPU)")
         fl = int(vals.get("fps_limit", 0))
         fps_var.set("Uncapped" if fl == 0 else (f"{fl} FPS" if fl in FPS_CAP_CHOICES else "60 FPS"))
@@ -1301,7 +1316,7 @@ def player_setup(install, quick_launch=False, auto_update=True):
         hud_var.set(bool(int(vals.get("show_fps", 1))))
 
     def vars_to_dict():
-        rs = res_choices.index(res_var.get()) + 1 if res_var.get() in res_choices else 2
+        rs = next((v for (v, label) in RES_SCALE_CHOICES if label == res_var.get()), 2)
         fm = next((k for k, v in DISPLAY_MODE_LABELS.items() if v == mode_var.get()), 0)
         try:
             ww_s, wh_s = win_var.get().split("x", 1)

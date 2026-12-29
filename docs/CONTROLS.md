@@ -36,7 +36,9 @@ An XInput controller uses the game's original controls. When using native PC Mou
 ## In-game settings overlay
 
 Press **F1** or **Home** in the Windows D3D11 or native Linux OpenGL build to open the settings overlay.
-- **Display & Graphics** changes the aspect ratio, VSync, FPS cap, FidelityFX CAS, and FPS HUD. Restart after changing the internal resolution.
+- **Display & Graphics** changes the internal resolution, aspect ratio, display mode, window size, VSync, FPS cap, FidelityFX CAS, and FPS HUD. All of them apply immediately, without a restart.
+  - **Internal 3D Resolution**: Native (the window's or screen's own pixels), Original (640x480), or 2x–8x. At 16:9, 3x is 1920x1080, 4x is 2560x1440, 6x is 3840x2160 (4K) and 8x is 5120x2880; other aspects widen or heighten the same steps (4x is 2560x1600 at 16:10 and 3360x1440 at 21:9).
+  - **Aspect Ratio**: Auto (match the window or screen), 16:9, 16:10, 21:9, 32:9 or 4:3. The game draws a wider field of view and keeps the HUD in proportion: the picture is never stretched, only letterboxed when you pick a ratio other than the window's.
 - **Controls & Aim**: Interactive tuning of Mouse Sensitivity, Horizontal/Vertical sensitivity multipliers, Stick Deadzone compensation curve, EMA smoothing, and Invert Y.
 - **Audio / System Telemetry**: Real-time software master volume (0-100%) and mute toggle alongside live FPS, frame time, draw calls, and pipeline telemetry.
 - **Network** shows the local and virtual addresses, UDP ports, active sockets, and packet counts. Restart after changing the port offset for another local instance.

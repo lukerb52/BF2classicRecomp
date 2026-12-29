@@ -5,7 +5,7 @@ use swbf2_launcher_lib::config_manager::RecompConfig;
 fn test_default_config() {
     let cfg = RecompConfig::default();
     assert_eq!(cfg.res_scale, 2);
-    assert_eq!(cfg.aspect, "16:9");
+    assert_eq!(cfg.aspect, "auto");
     assert_eq!(cfg.fullscreen, 0);
     assert_eq!(cfg.cas, 1);
     assert_eq!(cfg.anisotropy, 16);
@@ -119,14 +119,18 @@ fn test_config_env_map() {
 #[test]
 fn test_config_clamping() {
     let mut cfg = RecompConfig::default();
-    cfg.res_scale = 99; // should clamp to 4
+    cfg.res_scale = 99; // should clamp to 8 (5K at 16:9)
     cfg.deadzone = 5.0; // should clamp to 0.9
     cfg.audio_volume = 250; // should clamp to 100
     cfg.net_port_base = 99999; // should clamp to 30000
     cfg.sanitize();
 
-    assert_eq!(cfg.res_scale, 4);
+    assert_eq!(cfg.res_scale, 8);
     assert!((cfg.deadzone - 0.9).abs() < 1e-4);
     assert_eq!(cfg.audio_volume, 100);
     assert_eq!(cfg.net_port_base, 30000);
+
+    cfg.res_scale = 0; // native stays native
+    cfg.sanitize();
+    assert_eq!(cfg.res_scale, 0);
 }

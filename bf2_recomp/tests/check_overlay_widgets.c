@@ -29,13 +29,11 @@ void gpu_world_get_adapter_name(char *out, size_t cap)
 {
     if (out && cap) { strncpy(out, "Test GPU", cap - 1); out[cap - 1] = '\0'; }
 }
-#ifdef _WIN32
 void xbox_FramebufferWindowApplyDisplay(int mode, int client_w, int client_h)
 {
     (void)mode; (void)client_w; (void)client_h;
 }
 int xbox_FramebufferWindowGetMode(void) { return 0; }
-#endif
 void gpu_world_get_telemetry(double *fps, double *ms, uint32_t *rs, uint32_t *d, uint64_t *tot)
 {
     if (fps) *fps = 60.0;
@@ -72,12 +70,18 @@ int main(void)
     OverlayConfig *cfg = overlay_get_config();
     assert(cfg != NULL);
 
-    // In Display Tab, Row 0 is Resolution Scale (1..4)
+    // In Display Tab, Row 0 is the internal resolution: Native (0), Original (1), 2x .. 8x
     cfg->res_scale = 2;
     overlay_adjust_value(1);
     assert(cfg->res_scale == 3);
     overlay_adjust_value(-1);
     assert(cfg->res_scale == 2);
+    cfg->res_scale = 8;
+    overlay_adjust_value(1);
+    assert(cfg->res_scale == 0);          /* wraps to Native */
+    overlay_adjust_value(-1);
+    assert(cfg->res_scale == 8);
+    cfg->res_scale = 2;
     // Row 1 is Display Mode (0=Windowed, 1=Borderless Fullscreen, 2=Maximized)
     overlay_navigate(1);
     cfg->fullscreen = 0;
@@ -90,11 +94,20 @@ int main(void)
     cfg->window_width = 1280;
     cfg->window_height = 720;
     overlay_adjust_value(1);
-    assert(cfg->window_width == 1366 && cfg->window_height == 768 && cfg->fullscreen == 0);
+    assert(cfg->window_width == 1280 && cfg->window_height == 800 && cfg->fullscreen == 0);
     overlay_adjust_value(-1);
     assert(cfg->window_width == 1280 && cfg->window_height == 720);
+    // Row 3 is the aspect ratio: auto, 16:9, 16:10, 21:9, 32:9, 4:3
+    overlay_navigate(1);
+    snprintf(cfg->aspect, sizeof(cfg->aspect), "auto");
+    overlay_adjust_value(1);
+    assert(strcmp(cfg->aspect, "16:9") == 0);
+    overlay_adjust_value(-2);
+    assert(strcmp(cfg->aspect, "4:3") == 0);
+    overlay_adjust_value(1);
+    assert(strcmp(cfg->aspect, "auto") == 0);
     // Navigate to Row 7: Occlusion Culling (Exact / Fast 60 FPS)
-    overlay_navigate(5);
+    overlay_navigate(4);
     cfg->occlusion_fast = 0;
     overlay_adjust_value(1);
     assert(cfg->occlusion_fast == 1);

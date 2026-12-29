@@ -630,6 +630,30 @@ int xbox_FramebufferDumpBmp(const char *path)
     return 0;
 }
 
+/* The shape the frame is shown at. A widescreen title draws its 640x480
+ * frame anamorphically for the display aspect (RECOMP_ASPECT), so the frame's
+ * own 4:3 would squeeze it; "auto" takes the window's shape the first time,
+ * which is what the title was told. Within 4:3 .. 4:1. */
+static double gdi_picture_aspect(LONG cw, LONG ch)
+{
+    static double s_aspect;
+    if (s_aspect <= 0.0) {
+        const char *a = getenv("RECOMP_ASPECT");
+        double w = 0.0, h = 0.0;
+        char sep = 0;
+        if (a && sscanf(a, "%lf%c%lf", &w, &sep, &h) == 3 && w > 0.0 && h > 0.0 &&
+            (sep == ':' || sep == '/' || sep == 'x'))
+            s_aspect = w / h;
+        else if (a && !strcmp(a, "widescreen"))
+            s_aspect = 16.0 / 9.0;
+        else
+            s_aspect = (double)cw / (double)ch;
+        if (s_aspect < 4.0 / 3.0) s_aspect = 4.0 / 3.0;
+        if (s_aspect > 4.0) s_aspect = 4.0;
+    }
+    return s_aspect;
+}
+
 /* GDI: the frame letterboxed into the client area, like the D3D11
  * presenter; the borders are cleared when the size changes. */
 static void gdi_blit(HWND hwnd, HDC hdc, const BITMAPINFO *bi)
@@ -637,6 +661,7 @@ static void gdi_blit(HWND hwnd, HDC hdc, const BITMAPINFO *bi)
     static LONG lw, lh;
     RECT c;
     LONG cw, ch, w, h;
+    double shape;
     GetClientRect(hwnd, &c);
     cw = c.right - c.left; ch = c.bottom - c.top;
     if (cw <= 0 || ch <= 0)
@@ -645,10 +670,11 @@ static void gdi_blit(HWND hwnd, HDC hdc, const BITMAPINFO *bi)
         FillRect(hdc, &c, (HBRUSH)GetStockObject(BLACK_BRUSH));
         lw = cw; lh = ch;
     }
-    if ((long long)cw * s_fb_height <= (long long)ch * s_fb_width) {
-        w = cw; h = (LONG)((long long)cw * s_fb_height / s_fb_width);
+    shape = gdi_picture_aspect(cw, ch);
+    if ((double)cw <= (double)ch * shape) {
+        w = cw; h = (LONG)((double)cw / shape + 0.5);
     } else {
-        h = ch; w = (LONG)((long long)ch * s_fb_width / s_fb_height);
+        h = ch; w = (LONG)((double)ch * shape + 0.5);
     }
     SetStretchBltMode(hdc, HALFTONE);
     SetBrushOrgEx(hdc, 0, 0, NULL);     /* HALFTONE wants it after the mode */
@@ -729,8 +755,10 @@ static DWORD WINAPI fb_thread(LPVOID unused)
             AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
         } else {
             for (;; scale--) {
+                /* "auto" (no ratio) draws for the window's shape: open at 16:9. */
+                double shape = aspect > 0.0 ? aspect : 16.0 / 9.0;
                 LONG cw = (LONG)s_fb_width * scale;
-                LONG ch = aspect > 0.0 ? (LONG)(cw / aspect + 0.5) : (LONG)s_fb_height * scale;
+                LONG ch = (LONG)(cw / shape + 0.5);
                 r.left = 0; r.top = 0;
                 r.right = cw; r.bottom = ch;
                 AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);

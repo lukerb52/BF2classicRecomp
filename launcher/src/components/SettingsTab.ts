@@ -60,18 +60,24 @@ export default {
             </h3>
 
             <div>
-              <label class="block text-xs font-mono text-slate-300 mb-1">Internal 3D Render Scale</label>
+              <label class="block text-xs font-mono text-slate-300 mb-1">Internal 3D Resolution</label>
               <select id="cfg-res-scale" class="w-full bg-recomp-dark border border-recomp-border rounded px-3 py-1.5 text-xs font-mono text-white focus:border-recomp-accent focus:outline-none">
-                <option value="1">1x Native (640x480)</option>
-                <option value="2">2x High Definition (1280x960 HD)</option>
-                <option value="3">3x Quad High Definition (1920x1440 QHD)</option>
-                <option value="4">4x Ultra HD 4K (2560x1920 4K)</option>
+                <option value="0">Native (match window / screen)</option>
+                <option value="1">1x Original (640x480)</option>
+                <option value="2">2x (1280x720 at 16:9)</option>
+                <option value="3">3x (1920x1080 at 16:9)</option>
+                <option value="4">4x (2560x1440 at 16:9)</option>
+                <option value="5">5x (3200x1800 at 16:9)</option>
+                <option value="6">6x 4K (3840x2160 at 16:9)</option>
+                <option value="7">7x (4480x2520 at 16:9)</option>
+                <option value="8">8x 5K (5120x2880 at 16:9)</option>
               </select>
             </div>
 
             <div>
               <label class="block text-xs font-mono text-slate-300 mb-1">Aspect Ratio</label>
               <select id="cfg-aspect" class="w-full bg-recomp-dark border border-recomp-border rounded px-3 py-1.5 text-xs font-mono text-white focus:border-recomp-accent focus:outline-none">
+                <option value="auto">Auto (match window / screen)</option>
                 <option value="16:9">16:9 (Native Modern Widescreen)</option>
                 <option value="16:10">16:10 (Steam Deck / WUXGA)</option>
                 <option value="21:9">21:9 (Ultrawide Panoramic)</option>
@@ -261,7 +267,7 @@ export default {
     `;
 
     const makeDefaultConfig = (): RecompConfig => ({
-      aspect: "16:9",
+      aspect: "auto",
       res_scale: 2,
       window_scale: 2,
       fullscreen: 0,
@@ -399,10 +405,15 @@ export default {
         await invoke("save_game_config", { config: updated });
         activeConfig = updated;
         const resLabels: Record<number, string> = {
-          1: "640x480 (1x Native)",
-          2: "1280x960 (2x HD)",
-          3: "1920x1440 (3x QHD)",
-          4: "2560x1920 (4x 4K)",
+          0: "Native (window)",
+          1: "640x480 (1x Original)",
+          2: "2x (1280x720 at 16:9)",
+          3: "3x (1920x1080 at 16:9)",
+          4: "4x (2560x1440 at 16:9)",
+          5: "5x (3200x1800 at 16:9)",
+          6: "6x 4K (3840x2160 at 16:9)",
+          7: "7x (4480x2520 at 16:9)",
+          8: "8x 5K (5120x2880 at 16:9)",
         };
         const footerRes = container.isConnected ? document.getElementById("footer-res-summary") : null;
         if (footerRes) footerRes.innerText = `INTERNAL: ${resLabels[updated.res_scale] || "2x HD"} | ASPECT: ${updated.aspect}`;

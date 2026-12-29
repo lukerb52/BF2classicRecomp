@@ -70,7 +70,7 @@ interface ServerInfo {
 
 function defaultConfig(): RecompConfig {
   return {
-    aspect: "16:9",
+    aspect: "auto",
     res_scale: 2,
     window_scale: 2,
     fullscreen: 0,
@@ -109,7 +109,8 @@ function clamp(val: number, min: number, max: number): number {
 
 function sanitizeConfig(cfg: RecompConfig): RecompConfig {
   const c = { ...defaultConfig(), ...cfg };
-  c.res_scale = Math.round(clamp(Number(c.res_scale), 1, 4));
+  // 0 = native (window), 1 = original 640x480, 2..8 = 2x..8x (6 = 4K at 16:9).
+  c.res_scale = Math.round(clamp(Number(c.res_scale), 0, 8));
   c.window_scale = Math.round(clamp(Number(c.window_scale), 1, 4));
   c.fullscreen = Number(c.fullscreen) > 0 ? 1 : 0;
   c.vsync = Number(c.vsync) > 0 ? 1 : 0;

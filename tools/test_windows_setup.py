@@ -122,7 +122,16 @@ class WindowsSetupTests(unittest.TestCase):
             "primary_is_discrete": True, "screen_w": 3840, "screen_h": 2160,
         })
         self.assertEqual(rec_ultra["tier"], "ULTRA")
-        self.assertEqual(rec_ultra["settings"]["res_scale"], 4)
+        self.assertEqual(rec_ultra["settings"]["res_scale"], 6)   # 3840x2160 internal
+        self.assertEqual(rec_ultra["settings"]["aspect"], "auto")
+
+        # Same GPU on a 1440p display -> 4x (2560x1440)
+        rec_ultra_qhd = windows_setup.recommend_settings({
+            "cpu_cores": 8, "cpu_threads": 16,
+            "primary_gpu": "NVIDIA GeForce RTX 4080", "primary_vram_mb": 16384,
+            "primary_is_discrete": True, "screen_w": 2560, "screen_h": 1440,
+        })
+        self.assertEqual(rec_ultra_qhd["settings"]["res_scale"], 4)
 
     def test_ini_roundtrip_preserves_comments_and_sections(self):
         ini = self.install / "bf2_recomp.ini"

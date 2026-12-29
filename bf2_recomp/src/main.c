@@ -60,6 +60,7 @@
 #endif
 #include "ohci.h"
 #include "cmdline_parser.h"
+#include "display_mode.h"
 #include "game_setup.h"
 #include "xnet_hle.h"
 
@@ -337,6 +338,26 @@ static void set_env_if_unset(const char *name, const char *val)
 #endif
 }
 
+/* The window's drawable size, for an "auto" aspect before the renderer has
+ * published its mode (display_mode.h). */
+#ifdef _WIN32
+extern HWND xbox_FramebufferWindowGetHwnd(void);
+static void bf2_window_size(uint32_t *w, uint32_t *h)
+{
+    HWND hwnd = xbox_FramebufferWindowGetHwnd();
+    RECT r;
+    *w = *h = 0;
+    if (hwnd && GetClientRect(hwnd, &r) && r.right > r.left && r.bottom > r.top) {
+        *w = (uint32_t)(r.right - r.left);
+        *h = (uint32_t)(r.bottom - r.top);
+    }
+}
+#else
+extern void xbox_FramebufferWindowGetDrawableSize(uint32_t *w, uint32_t *h);
+#define bf2_window_size xbox_FramebufferWindowGetDrawableSize
+#endif
+extern void bf2_widescreen_init(void);
+
 static void load_recomp_ini(void)
 {
     char path[MAX_PATH];
@@ -517,12 +538,16 @@ static void configure_runtime(void)
     set_env_if_unset("RECOMP_DEFER_SEGMENT_QUERY_FLUSH", "1");
     set_env_if_unset("RECOMP_DEFER_SEMAPHORE_QUERY_FLUSH", "1");
     set_env_if_unset("RECOMP_MKB", "1");
-    set_env_if_unset("RECOMP_ASPECT", "16:9");
+    /* Draw for the window's own shape (display_mode.h): true widescreen at
+     * any ratio, nothing stretched. */
+    set_env_if_unset("RECOMP_ASPECT", "auto");
     set_env_if_unset("RECOMP_RES_SCALE", "2");
     set_env_if_unset("RECOMP_SHADER_CACHE", "1");
     set_env_if_unset("RECOMP_WINDOW_TITLE", "Star Wars: Battlefront II - Native PC Recomp");
     set_env_if_unset("RECOMP_ANISOTROPY", "16");
     set_env_if_unset("RECOMP_CAS", "1");
+    bf2_display_set_window_source(bf2_window_size);
+    bf2_widescreen_init();
 #ifdef _WIN32
     bf2_register_gpu_resolve();
 #endif

@@ -128,13 +128,18 @@ export default {
     try {
       const cfg = await invoke<RecompConfig>("get_game_config");
       const resLabels: Record<number, string> = {
-        1: "640x480 (1x Native)",
-        2: "1280x960 (2x HD)",
-        3: "1920x1440 (3x QHD)",
-        4: "2560x1920 (4x 4K)",
+        0: "Native (window)",
+        1: "640x480 (1x Original)",
+        2: "2x (1280x720 at 16:9)",
+        3: "3x (1920x1080 at 16:9)",
+        4: "4x (2560x1440 at 16:9)",
+        5: "5x (3200x1800 at 16:9)",
+        6: "6x 4K (3840x2160 at 16:9)",
+        7: "7x (4480x2520 at 16:9)",
+        8: "8x 5K (5120x2880 at 16:9)",
       };
       const resElem = container.querySelector<HTMLElement>("#card-resolution");
-      if (resElem) resElem.innerText = resLabels[cfg.res_scale] || "1280x960 (2x HD)";
+      if (resElem) resElem.innerText = resLabels[cfg.res_scale] || "2x (1280x720 at 16:9)";
 
       const aspectElem = container.querySelector<HTMLElement>("#card-aspect");
       if (aspectElem) aspectElem.innerText = `Aspect: ${cfg.aspect} (${cfg.fullscreen ? "Fullscreen" : "Windowed"})`;

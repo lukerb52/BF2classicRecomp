@@ -23,6 +23,7 @@
 #include "bf2_cas_ps.h"
 #include "nv2a_world_backend.h"
 #include "overlay_menu.h"
+#include "display_mode.h"
 
 enum {
     WIDTH = NV2A_WORLD_WIDTH, HEIGHT = NV2A_WORLD_HEIGHT,
@@ -223,6 +224,14 @@ static struct {
     int failed;
     int trace_draws;
     uint32_t draws_in_frame;
+    /* The picture's aspect and the host size of the title's 640x480 surface
+     * (display_mode.h). A new mode is adopted between frames: at once for a
+     * settings change, after the window has held a new size for a moment. */
+    Bf2DisplayMode mode;
+    int mode_valid;
+    Bf2DisplayMode mode_pending;
+    int64_t mode_pending_tick;
+    uint32_t mode_generation;
 } world;
 
 /* Ends the open visibility span (see end_visibility_span). Called before any
@@ -234,33 +243,41 @@ static void end_visibility_span(void);
 static void resolve_visibility_uav_sync(void);
 static int queue_visibility_uav_frame(unsigned *out_staging_idx);
 
-static int world_aspect_is_16_9(void)
-{
-    static int s_169 = -1;
-    if (s_169 < 0) {
-        const char *e = getenv("RECOMP_ASPECT");
-        s_169 = (e && (!strcmp(e, "16:9") || !strcmp(e, "widescreen") || !strcmp(e, "16/9"))) ? 1 : 0;
-    }
-    return s_169;
-}
+extern HWND xbox_FramebufferWindowGetHwnd(void);
 
-static uint32_t world_res_scale(void)
+/* The size the picture is presented into: the swap chain once it exists,
+ * the window's client area before that. */
+static void world_window_size(uint32_t *w, uint32_t *h)
 {
-    static int s_scale = -1;
-    if (s_scale < 0) {
-        const char *e = getenv("RECOMP_RES_SCALE");
-        int v = (e && *e) ? atoi(e) : 1;
-        if (v < 1) v = 1;
-        if (v > 4) v = 4;
-        s_scale = v;
-        if (v > 1) {
-            uint32_t lw = WIDTH * (unsigned)v;
-            uint32_t lh = world_aspect_is_16_9() ? (lw * 9u) / 16u : HEIGHT * (unsigned)v;
-            fprintf(stderr, "[D3D11-WORLD] Native HD internal resolution scale: %dx (%ux%u)\n",
-                    v, lw, lh);
+    *w = world.swapchain_w;
+    *h = world.swapchain_h;
+    if (!world.swapchain || !*w || !*h) {
+        HWND hwnd = xbox_FramebufferWindowGetHwnd();
+        RECT r;
+        *w = *h = 0;
+        if (hwnd && GetClientRect(hwnd, &r) && r.right > r.left && r.bottom > r.top) {
+            *w = (uint32_t)(r.right - r.left);
+            *h = (uint32_t)(r.bottom - r.top);
         }
     }
-    return (uint32_t)s_scale;
+}
+
+/* The mode the first surfaces are created in. */
+static const Bf2DisplayMode *world_mode(void)
+{
+    if (!world.mode_valid) {
+        uint32_t ww, wh;
+        world_window_size(&ww, &wh);
+        world.mode_generation = bf2_display_generation();
+        bf2_display_mode(ww, wh, D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION, &world.mode);
+        world.mode_valid = 1;
+        bf2_display_publish(&world.mode);
+        fprintf(stderr, "[D3D11-WORLD] internal %ux%u at %u:%u (res_scale %d)\n",
+                world.mode.render_w, world.mode.render_h,
+                (unsigned)world.mode.aspect.w, (unsigned)world.mode.aspect.h,
+                world.mode.res_scale);
+    }
+    return &world.mode;
 }
 
 static double s_live_fps = 0.0;
@@ -278,7 +295,7 @@ void gpu_world_get_telemetry(double *out_fps, double *out_frame_ms,
 {
     if (out_fps) *out_fps = s_live_fps;
     if (out_frame_ms) *out_frame_ms = s_live_frame_ms;
-    if (out_res_scale) *out_res_scale = world_res_scale();
+    if (out_res_scale) *out_res_scale = (uint32_t)world.mode.res_scale;
     if (out_draws_in_frame) *out_draws_in_frame = s_last_draws_in_frame;
     if (out_total_draws) *out_total_draws = world.draws;
 }
@@ -302,18 +319,16 @@ void gpu_world_get_adapter_name(char *out, size_t cap)
     out[cap - 1] = '\0';
 }
 
-static uint32_t surface_scale(uint32_t width, uint32_t height)
-{
-    return (width == WIDTH && height == HEIGHT) ? world_res_scale() : 1u;
-}
-
+/* Host size of a guest surface: the title's 640x480 surface follows the
+ * display mode, every other surface keeps its own size. */
 static void surface_dims(uint32_t width, uint32_t height, uint32_t *out_w, uint32_t *out_h)
 {
-    uint32_t s = surface_scale(width, height);
-    uint32_t w = width * s;
-    uint32_t h = height * s;
-    if (s >= 2 && width == WIDTH && height == HEIGHT && world_aspect_is_16_9())
-        h = (w * 9u) / 16u;
+    uint32_t w = width, h = height;
+    if (width == WIDTH && height == HEIGHT) {
+        const Bf2DisplayMode *m = world_mode();
+        w = m->render_w;
+        h = m->render_h;
+    }
     if (out_w) *out_w = w;
     if (out_h) *out_h = h;
 }
@@ -327,13 +342,14 @@ static uint32_t scale_dim_to_surface(uint32_t dim, uint32_t surf_dim, uint32_t t
 
 static uint32_t normalize_vis_pixels(uint32_t pixels)
 {
-    uint32_t s = world_res_scale();
-    if (s <= 1 || !pixels)
+    if (!pixels)
         return pixels;
     uint32_t tw, th;
     surface_dims(WIDTH, HEIGHT, &tw, &th);
     uint64_t div = (uint64_t)tw * th;
     uint64_t base = (uint64_t)WIDTH * HEIGHT;
+    if (div == base || !div)
+        return pixels;
     uint32_t out = (uint32_t)(((uint64_t)pixels * base + div / 2u) / div);
     return out ? out : 1u;
 }
@@ -1049,9 +1065,9 @@ static ColorSurface *bind_color(uint32_t *host, uint32_t width, uint32_t height)
         free_slot = 0;
     }
     s = &world.color[free_slot];
-    uint32_t scale = surface_scale(width, height);
     uint32_t tex_w, tex_h;
     surface_dims(width, height, &tex_w, &tex_h);
+    const int scaled = (tex_w != width || tex_h != height);
     if (!s->texture || s->tex_w != tex_w || s->tex_h != tex_h) {
         if (s->view) { ID3D11ShaderResourceView_Release(s->view); s->view = NULL; }
         if (s->target) { ID3D11RenderTargetView_Release(s->target); s->target = NULL; }
@@ -1070,7 +1086,7 @@ static ColorSurface *bind_color(uint32_t *host, uint32_t width, uint32_t height)
     s->width = width;
     s->height = height;
     s->pitch = width * 4;
-    if (scale == 1) {
+    if (!scaled) {
         ID3D11DeviceContext_UpdateSubresource(world.context, (ID3D11Resource *)s->texture,
                                              0, NULL, host, width * 4, 0);
     } else if (ensure_hd_blit_helpers()) {
@@ -1117,9 +1133,13 @@ static DepthSurface *bind_depth(float *host, uint8_t *stencil, uint32_t stride, 
     if (!s)
         return NULL;
     int64_t start = raster_ticks();
-    uint32_t scale = surface_scale(width, height);
     uint32_t tex_w, tex_h;
     surface_dims(width, height, &tex_w, &tex_h);
+    const int scaled = (tex_w != width || tex_h != height);
+    /* Whole multiples copy each guest pixel into its block; any other ratio
+     * takes the nearest guest pixel for each host one. */
+    const uint32_t scale = (scaled && tex_w % width == 0 && tex_h % height == 0 &&
+                            tex_w / width == tex_h / height) ? tex_w / width : 0;
     if (!s->texture || s->tex_w != tex_w || s->tex_h != tex_h) {
         if (s->view) { ID3D11DepthStencilView_Release(s->view); s->view = NULL; }
         if (s->texture) { ID3D11Texture2D_Release(s->texture); s->texture = NULL; }
@@ -1135,7 +1155,7 @@ static DepthSurface *bind_depth(float *host, uint8_t *stencil, uint32_t stride, 
     }
     s->width = width;
     s->height = height;
-    if (scale > 1) {
+    if (scaled) {
         int all_clear = 1;
         for (int y = 0; y < (int)height && all_clear; y++) {
             for (int x = 0; x < (int)width; x++) {
@@ -1163,7 +1183,7 @@ static DepthSurface *bind_depth(float *host, uint8_t *stencil, uint32_t stride, 
             }
             DepthPixel *buf = (DepthPixel *)malloc((size_t)tex_w * tex_h * sizeof(DepthPixel));
             if (buf) {
-                if (tex_w == width * scale && tex_h == height * scale) {
+                if (scale) {
                     for (uint32_t y = 0; y < height; y++) {
                         for (uint32_t x = 0; x < width; x++) {
                             const unsigned cell = y * stride + x;
@@ -3800,6 +3820,57 @@ static int init_swapchain(HWND hwnd)
            world.present_ps_cas && world.present_ps_linear && world.present_samp;
 }
 
+/* After the present: adopt the mode the settings and the window now ask for.
+ * A settings change applies at once. A new window size waits until it has
+ * held for a quarter of a second, so dragging a window edge does not rebuild
+ * the surfaces every frame. */
+static void world_mode_update(void)
+{
+    const Bf2DisplayMode *cur = world_mode();
+    uint32_t gen = bf2_display_generation();
+    uint32_t ww, wh;
+    Bf2DisplayMode want;
+    world_window_size(&ww, &wh);
+    if (!ww || !wh)
+        return;
+    bf2_display_mode(ww, wh, D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION, &want);
+
+    if (want.render_w == cur->render_w && want.render_h == cur->render_h) {
+        /* The same surfaces: only where the picture sits, or the aspect of
+         * a surface that keeps its size (the original 640x480). */
+        world.mode_generation = gen;
+        world.mode_pending_tick = 0;
+        if (memcmp(&want, cur, sizeof want) != 0) {
+            world.mode = want;
+            bf2_display_publish(&world.mode);
+        }
+        return;
+    }
+    if (gen == world.mode_generation && world.frequency) {
+        int64_t now = world_ticks();
+        if (!world.mode_pending_tick || memcmp(&want, &world.mode_pending, sizeof want) != 0) {
+            world.mode_pending = want;
+            world.mode_pending_tick = now;
+            return;
+        }
+        if ((now - world.mode_pending_tick) * 4 < world.frequency)
+            return;
+    }
+
+    /* Reports still pending were counted at the old size. Then every
+     * resident surface goes back to guest memory and is dropped; the next
+     * draws rebuild them at the new size from that copy. */
+    flush_visibility_reports(NV2A_FLUSH_SRC_INTERNAL);
+    sync_world(NULL, 0, NULL, 1);
+    world.mode = want;
+    world.mode_generation = gen;
+    world.mode_pending_tick = 0;
+    bf2_display_publish(&world.mode);
+    fprintf(stderr, "[D3D11-WORLD] internal %ux%u at %u:%u (res_scale %d) in a %ux%u window\n",
+            want.render_w, want.render_h, (unsigned)want.aspect.w, (unsigned)want.aspect.h,
+            want.res_scale, ww, wh);
+}
+
 static int present_world(const void *target, uint32_t pitch)
 {
     (void)pitch;
@@ -3852,36 +3923,15 @@ static int present_world(const void *target, uint32_t pitch)
     ID3D11DeviceContext_OMSetRenderTargets(world.context, 1, &back_rtv, NULL);
     ID3D11DeviceContext_ClearRenderTargetView(world.context, back_rtv, black);
 
-    /* Aspect-ratio preserving presentation viewport with optional widescreen override */
-    uint32_t sw = surface->width ? surface->width : WIDTH;
-    uint32_t sh = surface->height ? surface->height : HEIGHT;
-    const char *aspect_env = getenv("RECOMP_ASPECT");
-    float aspect = (float)sw / (float)sh;
-    if (aspect_env && *aspect_env) {
-        if (!strcmp(aspect_env, "16:9") || !strcmp(aspect_env, "widescreen") || !strcmp(aspect_env, "16/9"))
-            aspect = 16.0f / 9.0f;
-        else if (!strcmp(aspect_env, "4:3") || !strcmp(aspect_env, "4/3"))
-            aspect = 4.0f / 3.0f;
-        else if (!strcmp(aspect_env, "16:10") || !strcmp(aspect_env, "16/10"))
-            aspect = 16.0f / 10.0f;
-        else if (!strcmp(aspect_env, "21:9") || !strcmp(aspect_env, "21/9") || !strcmp(aspect_env, "ultrawide"))
-            aspect = 21.0f / 9.0f;
-        else if (!strcmp(aspect_env, "32:9") || !strcmp(aspect_env, "32/9") || !strcmp(aspect_env, "superultrawide"))
-            aspect = 32.0f / 9.0f;
-        else if (!strcmp(aspect_env, "stretch") || !strcmp(aspect_env, "fill"))
-            aspect = (float)world.swapchain_w / (float)world.swapchain_h;
-    }
-    float view_w = (float)world.swapchain_w;
-    float view_h = view_w / aspect;
-    if (view_h > (float)world.swapchain_h) {
-        view_h = (float)world.swapchain_h;
-        view_w = view_h * aspect;
-    }
+    /* The picture at its own aspect, centred: the whole window for "auto". */
+    int32_t view_x = 0, view_y = 0, view_w = (int32_t)world.swapchain_w, view_h = (int32_t)world.swapchain_h;
+    bf2_fit_viewport(world_mode()->aspect, world.swapchain_w, world.swapchain_h,
+                     &view_x, &view_y, &view_w, &view_h);
     D3D11_VIEWPORT vp;
-    vp.Width = view_w;
-    vp.Height = view_h;
-    vp.TopLeftX = ((float)world.swapchain_w - view_w) * 0.5f;
-    vp.TopLeftY = ((float)world.swapchain_h - view_h) * 0.5f;
+    vp.Width = (float)view_w;
+    vp.Height = (float)view_h;
+    vp.TopLeftX = (float)view_x;
+    vp.TopLeftY = (float)view_y;
     vp.MinDepth = 0;
     vp.MaxDepth = 1;
     ID3D11DeviceContext_RSSetViewports(world.context, 1, &vp);
@@ -3972,26 +4022,11 @@ static int present_world(const void *target, uint32_t pitch)
             s_fps_frames = 0;
             if (show_fps) {
                 char title[256];
-                uint32_t rs = world_res_scale();
-                uint32_t tw, th;
-                surface_dims(WIDTH, HEIGHT, &tw, &th);
-                if (tw == 1280u && th == 720u) {
-                    _snprintf_s(title, sizeof title, _TRUNCATE,
-                                "Star Wars: Battlefront II - Native PC Recomp [%.1f FPS | 720p HD]",
-                                s_live_fps);
-                } else if (tw == 1920u && th == 1080u) {
-                    _snprintf_s(title, sizeof title, _TRUNCATE,
-                                "Star Wars: Battlefront II - Native PC Recomp [%.1f FPS | 1080p FHD]",
-                                s_live_fps);
-                } else if (tw == 2560u && th == 1440u) {
-                    _snprintf_s(title, sizeof title, _TRUNCATE,
-                                "Star Wars: Battlefront II - Native PC Recomp [%.1f FPS | 1440p QHD]",
-                                s_live_fps);
-                } else {
-                    _snprintf_s(title, sizeof title, _TRUNCATE,
-                                "Star Wars: Battlefront II - Native PC Recomp [%.1f FPS | %ux HD]",
-                                s_live_fps, rs);
-                }
+                const Bf2DisplayMode *m = world_mode();
+                _snprintf_s(title, sizeof title, _TRUNCATE,
+                            "Star Wars: Battlefront II - Native PC Recomp [%.1f FPS | %ux%u %u:%u]",
+                            s_live_fps, m->render_w, m->render_h,
+                            (unsigned)m->aspect.w, (unsigned)m->aspect.h);
                 extern void xbox_FramebufferWindowSetTitleText(const char *title);
                 xbox_FramebufferWindowSetTitleText(title);
                 s_was_showing_fps = 1;
@@ -4069,6 +4104,7 @@ static int present_world(const void *target, uint32_t pitch)
     vsh_ib_cache_reset();
     for (int i = 0; i < COLOR_SLOTS; i++)
         world.color[i].rgb_draws = 0;
+    world_mode_update();
     if (gt)
         s_gt.pres_tail_ms += world_ms(world_ticks() - p3);
     return 1;

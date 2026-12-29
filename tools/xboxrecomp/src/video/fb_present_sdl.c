@@ -203,6 +203,31 @@ static pthread_mutex_t s_overlay_lock = PTHREAD_MUTEX_INITIALIZER;
 static char          s_pending_title[192];
 static volatile int  s_title_dirty = 0;
 
+/* Display mode from the settings overlay: 0 windowed at a client size,
+ * 1 borderless fullscreen, 2 maximized, as on the Windows window. Asked for
+ * on any thread, done by the window's own (SDL wants its window calls
+ * there); xbox_FramebufferWindowGetMode reports what the window is in. */
+static volatile int  s_display_req_pending = 0;
+static volatile int  s_display_req_mode = 0, s_display_req_w = 0, s_display_req_h = 0;
+static volatile int  s_display_mode_now = 0;
+/* The window size last asked for (main thread). The overlay sends every
+ * setting on each change, so only a different size resizes: a window the
+ * user has dragged keeps its size. */
+static int           s_applied_w = 0, s_applied_h = 0;
+
+void xbox_FramebufferWindowApplyDisplay(int mode, int client_w, int client_h)
+{
+    __atomic_store_n(&s_display_req_mode, mode, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_display_req_w, client_w, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_display_req_h, client_h, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_display_req_pending, 1, __ATOMIC_RELEASE);
+}
+
+int xbox_FramebufferWindowGetMode(void)
+{
+    return __atomic_load_n(&s_display_mode_now, __ATOMIC_RELAXED);
+}
+
 void *xbox_FramebufferWindowGetHwnd(void)
 {
     return (void *)s_sdl_win;
@@ -415,6 +440,74 @@ static void toggle_sdl_fullscreen(SDL_Window *win)
     SDL_SetWindowFullscreen(win, is_fs ? 0u : SDL_WINDOW_FULLSCREEN_DESKTOP);
 }
 
+static int window_display_mode(SDL_Window *win)
+{
+    Uint32 flags = SDL_GetWindowFlags(win);
+    if (flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP))
+        return 1;
+    return (flags & SDL_WINDOW_MAXIMIZED) ? 2 : 0;
+}
+
+/* The overlay's request, if any, on the window's thread. Only what differs
+ * is changed: the overlay re-applies every setting on each adjustment. */
+static void apply_display_request(SDL_Window *win, int use_gl)
+{
+    int mode, w, h, now;
+    if (!__atomic_exchange_n(&s_display_req_pending, 0, __ATOMIC_ACQ_REL))
+        return;
+    mode = __atomic_load_n(&s_display_req_mode, __ATOMIC_RELAXED);
+    w = __atomic_load_n(&s_display_req_w, __ATOMIC_RELAXED);
+    h = __atomic_load_n(&s_display_req_h, __ATOMIC_RELAXED);
+    now = window_display_mode(win);
+    if (mode == 1) {
+        if (now != 1)
+            SDL_SetWindowFullscreen(win, SDL_WINDOW_FULLSCREEN_DESKTOP);
+    } else if (mode == 2) {
+        if (now == 1)
+            SDL_SetWindowFullscreen(win, 0);
+        if (now != 2)
+            SDL_MaximizeWindow(win);
+    } else {
+        if (now == 1)
+            SDL_SetWindowFullscreen(win, 0);
+        else if (now == 2)
+            SDL_RestoreWindow(win);
+        if (w >= 320 && h >= 240 && (w != s_applied_w || h != s_applied_h)) {
+            SDL_SetWindowSize(win, w, h);
+            SDL_SetWindowPosition(win, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+        }
+    }
+    if (w >= 320 && h >= 240) {
+        s_applied_w = w;
+        s_applied_h = h;
+    }
+    update_window_sizes(win, use_gl);
+}
+
+/* The software presenter draws the 640x480 frame at the picture's aspect:
+ * the title renders it anamorphically for that shape. "auto" takes the
+ * window's shape when the window opens, which is what the title was told. */
+static double s_soft_aspect;
+
+static void update_logical_size(SDL_Renderer *ren)
+{
+    int lw;
+    if (!ren)
+        return;
+    if (s_soft_aspect <= 0.0) {
+        int ow = 0, oh = 0;
+        s_soft_aspect = parse_aspect_ratio();
+        if (s_soft_aspect <= 0.0 && SDL_GetRendererOutputSize(ren, &ow, &oh) == 0 && ow > 0 && oh > 0)
+            s_soft_aspect = (double)ow / (double)oh;
+        if (s_soft_aspect < 4.0 / 3.0)
+            s_soft_aspect = 4.0 / 3.0;
+        if (s_soft_aspect > 4.0)
+            s_soft_aspect = 4.0;
+    }
+    lw = (int)((double)FB_H * s_soft_aspect + 0.5);
+    SDL_RenderSetLogicalSize(ren, lw, (int)FB_H);
+}
+
 int xbox_HostWindowMain(int (*guest_main)(void))
 {
     SDL_Window *win = NULL;
@@ -464,23 +557,45 @@ int xbox_HostWindowMain(int (*guest_main)(void))
         return guest_main();
     }
 
-    int init_w = (int)FB_W * scale;
-    int init_h = aspect > 0.0 ? (int)((double)init_w / aspect + 0.5) : (int)FB_H * scale;
+    /* RECOMP_WINDOW_WIDTH x RECOMP_WINDOW_HEIGHT (window_width/height in the
+     * INI), else RECOMP_WINDOW_SCALE times the frame at the picture's aspect,
+     * 16:9 for "auto". Made smaller, keeping its shape, until it fits. */
+    int init_w, init_h;
     {
+        const char *ew = getenv("RECOMP_WINDOW_WIDTH");
+        const char *eh = getenv("RECOMP_WINDOW_HEIGHT");
+        int want_w = ew ? atoi(ew) : 0, want_h = eh ? atoi(eh) : 0;
+        double shape = aspect > 0.0 ? aspect : 16.0 / 9.0;
         SDL_Rect bounds;
-        if (SDL_GetDisplayUsableBounds(0, &bounds) == 0 && bounds.w > 0 && bounds.h > 0) {
-            while (scale > 1 && (init_w > bounds.w || init_h > bounds.h)) {
-                scale--;
-                init_w = (int)FB_W * scale;
-                init_h = aspect > 0.0 ? (int)((double)init_w / aspect + 0.5) : (int)FB_H * scale;
-            }
+        if (want_w >= 320 && want_h >= 240) {
+            init_w = want_w;
+            init_h = want_h;
+        } else {
+            init_w = (int)FB_W * scale;
+            init_h = (int)((double)init_w / shape + 0.5);
+        }
+        s_applied_w = init_w;
+        s_applied_h = init_h;
+        if (SDL_GetDisplayUsableBounds(0, &bounds) == 0 && bounds.w > 0 && bounds.h > 0 &&
+            (init_w > bounds.w || init_h > bounds.h)) {
+            double kx = (double)bounds.w / (double)init_w;
+            double ky = (double)bounds.h / (double)init_h;
+            double k = kx < ky ? kx : ky;
+            init_w = (int)((double)init_w * k);
+            init_h = (int)((double)init_h * k);
         }
     }
 
-    /* Honor the same fullscreen environment setting as the Windows presenter. */
+    /* Honor the same fullscreen environment setting as the Windows presenter:
+     * 1 borderless fullscreen, 2 maximized. */
     Uint32 window_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
-    if (env_on("RECOMP_FULLSCREEN"))
-        window_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
+    {
+        const char *fs = getenv("RECOMP_FULLSCREEN");
+        if (fs && fs[0] == '2')
+            window_flags |= SDL_WINDOW_MAXIMIZED;
+        else if (env_on("RECOMP_FULLSCREEN"))
+            window_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
+    }
 
     if (want_direct_gl) {
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
@@ -527,7 +642,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
             SDL_QuitSubSystem(FBWIN_SDL_SUBSYSTEMS);
             return guest_main();
         }
-        SDL_RenderSetLogicalSize(ren, (int)FB_W, (int)FB_H);
+        update_logical_size(ren);
         {
             SDL_RendererInfo ri;
             if (SDL_GetRendererInfo(ren, &ri) == 0)
@@ -702,6 +817,10 @@ int xbox_HostWindowMain(int (*guest_main)(void))
                     rel_mouse_active = want_rel;
             }
         }
+
+        /* Window mode and size from the settings overlay. */
+        apply_display_request(win, s_gl_ctx != NULL);
+        __atomic_store_n(&s_display_mode_now, window_display_mode(win), __ATOMIC_RELAXED);
 
         /* Apply any pending title change from the render thread cleanly on main thread. */
         if (__atomic_load_n(&s_title_dirty, __ATOMIC_RELAXED)) {

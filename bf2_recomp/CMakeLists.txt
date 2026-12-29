@@ -30,8 +30,10 @@ file(GLOB RECOMP_GEN_SOURCES CONFIGURE_DEPENDS "src/recomp/gen/*.c")
 set(GAME_SOURCES
     src/main.c
     src/cmdline_parser.c
+    src/display_mode.c
     src/game_setup.c
     src/recomp_manual.c
+    src/widescreen.c
     src/xnet_hle.c
     src/xnet_hle_guest.c
 )
@@ -152,6 +154,13 @@ enable_testing()
 add_executable(check_cli_args tests/check_cli_args.c src/cmdline_parser.c)
 add_test(NAME check_cli_args COMMAND check_cli_args)
 
+add_executable(check_display_mode tests/check_display_mode.c src/display_mode.c src/widescreen.c)
+target_include_directories(check_display_mode PRIVATE src src/recomp/gen)
+if(NOT MSVC)
+    target_link_libraries(check_display_mode PRIVATE m)
+endif()
+add_test(NAME check_display_mode COMMAND check_display_mode)
+
 add_executable(check_xnet_hle tests/check_xnet_hle.c src/xnet_hle.c)
 target_include_directories(check_xnet_hle PRIVATE src)
 if(WIN32)
@@ -165,8 +174,12 @@ if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(check_overlay_config
         tests/check_overlay_config.c
         src/overlay_config.c
+        src/display_mode.c
     )
     target_include_directories(check_overlay_config PRIVATE src)
+    if(NOT MSVC)
+        target_link_libraries(check_overlay_config PRIVATE m)
+    endif()
     add_test(NAME check_overlay_config COMMAND check_overlay_config)
 
     add_executable(check_overlay_draw
@@ -183,6 +196,7 @@ if(WIN32 OR BF2_ENABLE_OPENGL)
         src/overlay_menu.c
         src/overlay_draw.c
         src/overlay_config.c
+        src/display_mode.c
     )
     target_include_directories(check_overlay_widgets PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}")
     if(WIN32)
@@ -196,7 +210,7 @@ if(WIN32 OR BF2_ENABLE_OPENGL)
 endif()
 
 # These fixtures use assert for their checks, including in Release builds.
-foreach(test_target check_cli_args check_xnet_hle check_overlay_config check_overlay_draw check_overlay_widgets)
+foreach(test_target check_cli_args check_display_mode check_xnet_hle check_overlay_config check_overlay_draw check_overlay_widgets)
     if(TARGET ${test_target})
         if(MSVC)
             target_compile_options(${test_target} PRIVATE /UNDEBUG)

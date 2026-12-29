@@ -12,6 +12,7 @@
 #include "overlay_menu.h"
 #endif
 #include "gpu_world.h"
+#include "display_mode.h"
 #include "nv2a_vsh_interp.h"
 #include "nv2a_world_backend.h"
 
@@ -579,6 +580,38 @@ static int run_fixture(void)
         printf("depth_write without depth_test: color=%08X depth=%.1f (%s)\n",
                color[p], depth[p],
                (color[p] == 0xFF4488CCu && depth[p] == 500.0f) ? "PASS" : "FAIL");
+    }
+
+    /* A resolution change from the settings: the present after it writes the
+     * surfaces back and drops them, and the next draw lands on a surface of
+     * the new size that still reads back. */
+    {
+        const unsigned p = 20 * NV2A_WORLD_WIDTH + 20;
+        Bf2DisplayMode before = {0}, after = {0};
+        state.depth_test_enable = 0;
+        state.depth_write = 0;
+        quad(0, 0, 0.0f, 0xFF00AA55u);
+        if (!backend->draw(&draw)) return 58;
+        if (backend->present(color, NV2A_WORLD_WIDTH * 4) && bf2_display_current(&before)) {
+            const int to = before.res_scale == 6 ? 3 : 6;
+            bf2_display_set(to, "16:9");
+            quad(0, 0, 0.0f, 0xFF00AA55u);
+            if (!backend->draw(&draw)) return 59;
+            backend->present(color, NV2A_WORLD_WIDTH * 4);
+            bf2_display_current(&after);
+            quad(0, 0, 0.0f, 0xFF5500AAu);
+            if (!backend->draw(&draw)) return 60;
+            backend->sync(NULL, 0, NULL, 0);
+            const int sw_ok = after.render_w == (to == 6 ? 3840u : 1920u) &&
+                              after.render_h == (to == 6 ? 2160u : 1080u) &&
+                              color[p] == 0xFF5500AAu;
+            printf("live resolution change: %ux%u -> %ux%u, pixel %08X (%s)\n",
+                   before.render_w, before.render_h, after.render_w, after.render_h,
+                   color[p], sw_ok ? "PASS" : "FAIL");
+            ok &= sw_ok;
+        } else {
+            printf("live resolution change: no presenter in this fixture (skipped)\n");
+        }
     }
     ok &= check_vertex_program();
     return !ok;

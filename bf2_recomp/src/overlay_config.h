@@ -8,11 +8,11 @@ extern "C" {
 #endif
 
 typedef struct {
-    int   res_scale;        /* 1..4 (640x480 to 2560x1920) */
+    int   res_scale;        /* 0 = native (window), 1 = 640x480, 2..8 (6 = 3840x2160 at 16:9) */
     int   fullscreen;       /* 0 = Windowed, 1 = Borderless Fullscreen, 2 = Maximized */
     int   window_width;     /* 320..7680 */
     int   window_height;    /* 240..4320 */
-    char  aspect[16];       /* "16:9", "4:3", "21:9", "32:9" */
+    char  aspect[16];       /* "auto" (window's shape), "16:9", "16:10", "21:9", "32:9", "4:3", any W:H */
     int   vsync;            /* 0 or 1 */
     int   fps_limit;        /* 0, 30, 60, 90, 120, 144, 240 */
     int   cas;              /* 0 or 1 (Contrast Adaptive Sharpening) */

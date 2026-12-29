@@ -3,6 +3,7 @@
 #include "overlay_menu.h"
 #include "overlay_draw.h"
 #include "overlay_config.h"
+#include "display_mode.h"
 #include "xnet_hle.h"
 #include <stddef.h>
 #include <stdio.h>
@@ -18,9 +19,7 @@ extern void xbox_FramebufferWindowUnlockOverlay(void);
 #endif
 
 extern void xbox_InputKeysClear(void);
-#ifdef _WIN32
 extern int xbox_FramebufferWindowGetMode(void);
-#endif
 extern void gpu_world_get_telemetry(double *out_fps, double *out_frame_ms,
                                     uint32_t *out_res_scale, uint32_t *out_draws_in_frame,
                                     uint64_t *out_total_draws);
@@ -176,16 +175,84 @@ static const struct { int w, h; const char *label; } s_win_sizes[] = {
     {  960,  540, "960x540 (qHD)" },
     { 1024,  576, "1024x576" },
     { 1280,  720, "1280x720 (HD)" },
+    { 1280,  800, "1280x800 (16:10)" },
     { 1366,  768, "1366x768" },
     { 1600,  900, "1600x900 (HD+)" },
     { 1920, 1080, "1920x1080 (FHD)" },
+    { 1920, 1200, "1920x1200 (16:10)" },
+    { 2560, 1080, "2560x1080 (21:9)" },
+    { 2560, 1440, "2560x1440 (QHD)" },
+    { 3440, 1440, "3440x1440 (21:9)" },
+    { 3840, 2160, "3840x2160 (4K)" },
 };
 #define NUM_WIN_SIZES ((int)(sizeof(s_win_sizes) / sizeof(s_win_sizes[0])))
+
+/* Aspect choices, in stepper order (display_mode.h parses each). */
+static const char *const s_aspects[] = { "auto", "16:9", "16:10", "21:9", "32:9", "4:3" };
+#define NUM_ASPECTS ((int)(sizeof(s_aspects) / sizeof(s_aspects[0])))
+
+/* A resolved aspect by the name it is sold under. */
+static void aspect_name(Bf2Aspect a, char *out, size_t cap)
+{
+    static const struct { uint32_t w, h; const char *name; } known[] = {
+        {16, 9, "16:9"}, {8, 5, "16:10"}, {4, 3, "4:3"}, {5, 4, "5:4"},
+        {7, 3, "21:9"}, {64, 27, "21:9"}, {43, 18, "21:9"}, {12, 5, "21:9"},
+        {32, 9, "32:9"}, {16, 5, "32:10"}, {3, 2, "3:2"},
+    };
+    for (size_t i = 0; i < sizeof known / sizeof known[0]; i++) {
+        if (a.w == known[i].w && a.h == known[i].h) {
+            snprintf(out, cap, "%s", known[i].name);
+            return;
+        }
+    }
+    snprintf(out, cap, "%.2f:1", a.h ? (double)a.w / (double)a.h : 0.0);
+}
+
+/* What a resolution setting gives in this window, e.g. "6x  3840x2160 4K". */
+static void describe_resolution(int res_scale, const char *aspect, uint32_t win_w, uint32_t win_h,
+                                char *out, size_t cap)
+{
+    Bf2Aspect a = bf2_aspect_resolve(bf2_aspect_parse(aspect), win_w, win_h);
+    int32_t vx, vy, vw, vh;
+    uint32_t w, h;
+    bf2_fit_viewport(a, win_w, win_h, &vx, &vy, &vw, &vh);
+    bf2_render_size(res_scale, a, (uint32_t)vw, (uint32_t)vh, 0, &w, &h);
+    const char *tag = h == 2160u ? "  4K" : h == 2880u ? "  5K" : h == 1440u ? "  QHD" :
+                      h == 1080u ? "  FHD" : h == 720u ? "  HD" : "";
+    if (res_scale == BF2_RES_NATIVE)
+        snprintf(out, cap, "Native  %ux%u", w, h);
+    else if (res_scale == BF2_RES_ORIGINAL)
+        snprintf(out, cap, "Original  %ux%u", w, h);
+    else
+        snprintf(out, cap, "%dx  %ux%u%s", res_scale, w, h, tag);
+}
+
+/* The renderer's internal size, or what the settings would give. */
+static void current_render_size(const OverlayConfig *c, uint32_t win_w, uint32_t win_h,
+                                uint32_t *w, uint32_t *h)
+{
+    Bf2DisplayMode m;
+    if (bf2_display_current(&m)) {
+        *w = m.render_w;
+        *h = m.render_h;
+        return;
+    }
+    Bf2Aspect a = bf2_aspect_resolve(bf2_aspect_parse(c->aspect), win_w, win_h);
+    int32_t vx, vy, vw, vh;
+    bf2_fit_viewport(a, win_w, win_h, &vx, &vy, &vw, &vh);
+    bf2_render_size(c->res_scale, a, (uint32_t)vw, (uint32_t)vh, 0, w, h);
+}
 
 static void sync_config_from_env(OverlayConfig *cfg)
 {
     const char *e;
     if (!cfg) return;
+    /* What is in effect now, which a command-line switch may have set. */
+    cfg->res_scale = bf2_display_res_scale();
+    if ((e = getenv("RECOMP_ASPECT")) != NULL && *e) {
+        strncpy(cfg->aspect, e, sizeof(cfg->aspect) - 1);
+        cfg->aspect[sizeof(cfg->aspect) - 1] = '\0';
+    }
     if ((e = getenv("RECOMP_FULLSCREEN")) != NULL && *e) cfg->fullscreen = atoi(e);
     if ((e = getenv("RECOMP_WINDOW_WIDTH")) != NULL && *e) cfg->window_width = atoi(e);
     if ((e = getenv("RECOMP_WINDOW_HEIGHT")) != NULL && *e) cfg->window_height = atoi(e);
@@ -222,9 +289,7 @@ void overlay_set_open(bool open)
             xbox_InputKeysClear();
             overlay_config_load(&s_overlay.config, "bf2_recomp.ini");
             sync_config_from_env(&s_overlay.config);
-#ifdef _WIN32
             s_overlay.config.fullscreen = xbox_FramebufferWindowGetMode();
-#endif
             s_overlay.dragging_slider = -1;
             s_dragging_tab = -1;
             s_overlay.status_msg[0] = '\0';
@@ -409,7 +474,12 @@ void overlay_adjust_value(int delta)
     OverlayConfig *c = &s_overlay.config;
     if (s_overlay.active_tab == TAB_DISPLAY) {
         switch (s_overlay.selected_row) {
-            case 0: c->res_scale = (c->res_scale + delta); break;
+            case 0: {
+                /* Native, Original, 2x .. 8x; wraps like the other steppers. */
+                int n = BF2_RES_SCALE_MAX + 1;
+                c->res_scale = ((bf2_res_scale_clamp(c->res_scale) + delta) % n + n) % n;
+                break;
+            }
             case 1: c->fullscreen = (c->fullscreen + delta + 3) % 3; break;
             case 2: {
                 int idx = 4; /* default 1280x720 */
@@ -426,13 +496,12 @@ void overlay_adjust_value(int delta)
                 break;
             }
             case 3: {
-                static const char *aspects[] = { "16:9", "4:3", "16:10", "21:9", "32:9", "stretch" };
                 int idx = 0;
-                for (int i = 0; i < 6; i++) {
-                    if (!strcmp(c->aspect, aspects[i])) { idx = i; break; }
+                for (int i = 0; i < NUM_ASPECTS; i++) {
+                    if (!strcmp(c->aspect, s_aspects[i])) { idx = i; break; }
                 }
-                idx = (idx + delta + 6) % 6;
-                strncpy(c->aspect, aspects[idx], sizeof(c->aspect) - 1);
+                idx = (idx + delta + NUM_ASPECTS) % NUM_ASPECTS;
+                strncpy(c->aspect, s_aspects[idx], sizeof(c->aspect) - 1);
                 c->aspect[sizeof(c->aspect) - 1] = '\0';
                 break;
             }
@@ -755,14 +824,16 @@ static const OverlayBatch *build_overlay_batch(uint32_t screen_w, uint32_t scree
     if (!is_open) {
         char hud[140];
         const char *up = s_overlay.config.cas ? "CAS" : "LIN";
+        uint32_t int_w = 0, int_h = 0;
+        current_render_size(&s_overlay.config, screen_w, screen_h, &int_w, &int_h);
         if (net_status.active_sockets > 0) {
-            snprintf(hud, sizeof(hud), "%.1f FPS  %.1fms  |  %ux %s  |  %s P:%u  |  F1",
-                     live_fps, live_ms, boot_res_scale, up,
+            snprintf(hud, sizeof(hud), "%.1f FPS  %.1fms  |  %ux%u %s  |  %s P:%u  |  F1",
+                     live_fps, live_ms, int_w, int_h, up,
                      net_status.connect_target[0] ? "JOIN" : "LAN",
                      net_status.peer_count);
         } else {
-            snprintf(hud, sizeof(hud), "%.1f FPS  %.1fms  |  %ux %s%s  |  F1 Menu",
-                     live_fps, live_ms, boot_res_scale, up,
+            snprintf(hud, sizeof(hud), "%.1f FPS  %.1fms  |  %ux%u %s%s  |  F1 Menu",
+                     live_fps, live_ms, int_w, int_h, up,
                      s_overlay.config.audio_mute ? "  MUTED" : "");
         }
         float pw = overlay_measure_text(1.0f, hud) + 22.0f;
@@ -896,16 +967,7 @@ static const OverlayBatch *build_overlay_batch(uint32_t screen_w, uint32_t scree
                 char vbuf[64];
                 uint32_t vcol = COL_CYAN_BRIGHT;
                 if (r == 0) {
-                    int is_169 = (strcmp(c->aspect, "16:9") == 0 ||
-                                  strcmp(c->aspect, "widescreen") == 0 ||
-                                  strcmp(c->aspect, "16/9") == 0);
-                    const char *rlabel = c->res_scale == 1 ? "640x480" :
-                                         c->res_scale == 2 ? (is_169 ? "1280x720 HD" : "1280x960") :
-                                         c->res_scale == 3 ? (is_169 ? "1920x1080 FHD" : "1920x1440") :
-                                         (is_169 ? "2560x1440 QHD" : "2560x1920");
-                    snprintf(vbuf, sizeof(vbuf), "%dx (%s)%s", c->res_scale, rlabel,
-                             (c->res_scale != (int)boot_res_scale) ? " [RESTART]" : "");
-                    if (c->res_scale != (int)boot_res_scale) vcol = COL_AMBER;
+                    describe_resolution(c->res_scale, c->aspect, screen_w, screen_h, vbuf, sizeof(vbuf));
                 } else if (r == 1) {
                     snprintf(vbuf, sizeof(vbuf), "%s",
                              c->fullscreen == 1 ? "Borderless Fullscreen" :
@@ -921,7 +983,13 @@ static const OverlayBatch *build_overlay_batch(uint32_t screen_w, uint32_t scree
                     if (wl) snprintf(vbuf, sizeof(vbuf), "%s", wl);
                     else snprintf(vbuf, sizeof(vbuf), "%dx%d", c->window_width, c->window_height);
                 } else if (r == 3) {
-                    snprintf(vbuf, sizeof(vbuf), "%s", c->aspect);
+                    Bf2Aspect sel_aspect = bf2_aspect_parse(c->aspect);
+                    char an[24];
+                    aspect_name(bf2_aspect_resolve(sel_aspect, screen_w, screen_h), an, sizeof(an));
+                    if (bf2_aspect_is_auto(sel_aspect))
+                        snprintf(vbuf, sizeof(vbuf), "Auto (window, %s)", an);
+                    else
+                        snprintf(vbuf, sizeof(vbuf), "%s", c->aspect);
                 } else if (r == 5) {
                     if (c->fps_limit == 0) snprintf(vbuf, sizeof(vbuf), "UNCAPPED");
                     else snprintf(vbuf, sizeof(vbuf), "%d FPS", c->fps_limit);
@@ -1045,12 +1113,11 @@ static const OverlayBatch *build_overlay_batch(uint32_t screen_w, uint32_t scree
 #endif
         snprintf(d1, sizeof(d1), "GPU:  %s", adapter[0] ? adapter : "Hardware GPU");
         snprintf(d2, sizeof(d2), "API:  %s", api);
-        int is_169 = (strcmp(c->aspect, "16:9") == 0 ||
-                      strcmp(c->aspect, "widescreen") == 0 ||
-                      strcmp(c->aspect, "16/9") == 0);
-        uint32_t int_w = 640u * boot_res_scale;
-        uint32_t int_h = (boot_res_scale >= 2u && is_169) ? (int_w * 9u) / 16u : (480u * boot_res_scale);
-        snprintf(d3, sizeof(d3), "INT:  %ux (%ux%u)", boot_res_scale, int_w, int_h);
+        {
+            uint32_t int_w = 0, int_h = 0;
+            current_render_size(c, screen_w, screen_h, &int_w, &int_h);
+            snprintf(d3, sizeof(d3), "INT:  %ux%u", int_w, int_h);
+        }
         snprintf(d4, sizeof(d4), "OUT:  %ux%u  |  %s", screen_w, screen_h, c->cas ? "CAS ON" : "LINEAR");
         snprintf(d5, sizeof(d5), "CULL: %s  |  APU: %d%% %s",
                  c->occlusion_fast ? "FAST" : "EXACT",

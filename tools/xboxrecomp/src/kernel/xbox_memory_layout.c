@@ -26,6 +26,7 @@
 #include <string.h>
 #include <setjmp.h>
 #if !defined(_WIN32)
+#include <sched.h>    /* sched_yield */
 #include <unistd.h>   /* _exit */
 #endif
 
