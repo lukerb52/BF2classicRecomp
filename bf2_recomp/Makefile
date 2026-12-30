@@ -111,6 +111,7 @@ APP_SRCS := \
 	src/main.c \
 	src/cmdline_parser.c \
 	src/display_mode.c \
+	src/game_setup.c \
 	src/recomp_manual.c \
 	src/widescreen.c \
 	src/xnet_hle.c \

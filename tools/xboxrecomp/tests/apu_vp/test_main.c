@@ -46,6 +46,12 @@ uint8_t *mcpx_apu_phys(uint64_t addr)
 }
 
 const char *mcpx_apu_phys_class(uint64_t addr) { (void)addr; return "fake"; }
+/* The fake RAM holds no XBE image, so buffered ADPCM resolves like any read. */
+uint8_t *mcpx_apu_adpcm_buffer_phys(uint64_t addr, bool prefer_image)
+{
+    (void)prefer_image;
+    return mcpx_apu_phys(addr);
+}
 int apu_env_on(const char *name) { (void)name; return 0; }
 ApuIrqStats apu_irq_stats;
 

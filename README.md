@@ -6,6 +6,12 @@ An in-development x86-64 port of the original Xbox version of Battlefront II.
 The project builds the recompiled game and its host runtime. You supply the
 extracted files from your own Xbox disc.
 
+This fork is working toward the ultimate version of Battlefront II: split
+screen in every mode, PC mod support, and *Star Wars: Battlefront* (2004)
+alongside it. It builds on the Xbox recompilation by
+[sageajnz-create/BF2classicRecomp](https://github.com/sageajnz-create/BF2classicRecomp).
+See the [roadmap](ROADMAP.md) for the plan.
+
 ## Choose a build
 
 | Platform | Current status |
@@ -36,6 +42,8 @@ instructions. For Steam shortcuts on Bazzite, use the game executable directly.
 | [launcher/](launcher/) | Optional Tauri desktop hub and local browser preview |
 | [docs/](docs/) | Setup, controls, troubleshooting, development notes, and port history |
 | [HANDOFF.md](HANDOFF.md) | Latest verification and outstanding port work |
+| [ROADMAP.md](ROADMAP.md) | Where this port is going: Battlefront (2004), PC mods, split screen, native code |
+| [AGENTS.md](AGENTS.md) | How to work in the repository, for contributors and coding agents |
 
 Local disc backups belong under `local/disc/`. Extracted files and saves live
 in the game directory. Build output and staging stay under `bf2_recomp/build/`
