@@ -192,6 +192,7 @@ more.
 | File | Function | Change | Host side |
 | --- | --- | --- | --- |
 | `recomp_0029.c` | `sub_002292C0` | `xnet_guest_sub_002292C0(); return;` | `xnet_hle_guest.c` |
+| `recomp_0031.c` | `sub_0024E150` (GUI update) | Calls `bf2_text_entry_frame()` first | `text_entry.c` |
 | `recomp_0038.c` | `sub_002C0A70` | Both view-ratio stores to `0x00B6BEB8` call `bf2_widescreen_view_ratio_bits()` | `widescreen.c` |
 | `recomp_0038.c` | `sub_002C8C20` | The HUD-factor store to `0x004AC520` calls `bf2_widescreen_hud_scale_bits()` | `widescreen.c` |
 | `recomp_0075.c` | 20 XOnline entries, `0x003BD9C0`–`0x003BE0D4` | `xnet_guest_sub_X(); return;` | `xnet_hle_guest.c` |
@@ -242,6 +243,9 @@ The full section list is in
 | `0x004EBEA8` | LAN connect flag, set to 1 for LAN. `0xB73FA8` and `0x4AA990` are the dedicated and WAN flags, cleared for LAN | `recomp_manual.c` |
 | `0x0043CF84` | XPP memory-unit enumeration, stubbed to find none | `recomp_manual.c` |
 | `0x004393CC` | Guest event signalled by the D3D software-method path | `main.c` |
+| `sub_0024E150` | GUI update, once a frame: gathers pad input per viewport, then dispatches each viewport's events (`sub_0024F020`) to Lua | `text_entry.c`, `gen/recomp_0031.c` |
+| `sub_0024F280` | Posts a GUI input event `(viewport, input, value)`, stdcall. Input numbers index the name table at `0x004AAA28` (`Accept`=0 … `Misc`=2 … `KeyDown`=0x20), which Lua sees as `Input_<name>` | `text_entry.c` |
+| `0x004AA9F0` | Pointer to the four GUI viewports, 0x24C bytes each: screen name at +0x34, popup name at +0x74, error-box name at +0xB4 | `text_entry.c` |
 
 When you identify a function or global, add it here. ROADMAP Track A turns this
 table into a generated symbol map. Good sources of names:

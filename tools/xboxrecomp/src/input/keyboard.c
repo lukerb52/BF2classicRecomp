@@ -26,6 +26,18 @@
  * seen a poll late is indistinguishable from one made a poll later. */
 static volatile unsigned char s_key_down[256];
 
+/* Text entry (keyboard.h): a single-producer, single-consumer queue. */
+#define TEXT_QUEUE 64
+static volatile int s_text_active;
+static volatile unsigned char s_text_buf[TEXT_QUEUE];
+static volatile unsigned s_text_head, s_text_tail;
+#if defined(_MSC_VER)
+#include <intrin.h>
+#define TEXT_FENCE() _ReadWriteBarrier()
+#else
+#define TEXT_FENCE() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#endif
+
 void xbox_InputKeySet(int vk, int down)
 {
     if ((unsigned)vk < 256)
@@ -167,9 +179,13 @@ void xbox_InputKeyboardState(XBOX_INPUT_STATE *out)
     InputBindings b;
     uint8_t down[INPUT_KEY_COUNT];
 
-    /* One snapshot of the table, so a poll sees one set of keys. */
+    /* One snapshot of the table, so a poll sees one set of keys. While a
+     * text field is up the keys type instead (keyboard.h): only the arrows
+     * still steer, and Escape is B. */
+    int text = s_text_active;
     for (int vk = 0; vk < INPUT_KEY_COUNT; vk++)
-        down[vk] = s_key_down[vk];
+        down[vk] = (!text || (vk >= XBOX_VK_LEFT && vk <= XBOX_VK_DOWN))
+                   ? s_key_down[vk] : 0;
     xbox_InputKeyboardBindings(&b);
 
     memset(out, 0, sizeof *out);
@@ -177,6 +193,8 @@ void xbox_InputKeyboardState(XBOX_INPUT_STATE *out)
      * these as a pressure never sees a press if they are 1), stick keys
      * are full deflection and opposite keys cancel. */
     xbox_InputMap_KeysResolve(&b, down, &out->Gamepad);
+    if (text && s_key_down[XBOX_VK_ESCAPE])
+        out->Gamepad.bAnalogButtons[XBOX_BUTTON_B] = 255;
 
     /* The title's input layer looks for button edges, so the packet number
      * has to move whenever the state does or a press is never noticed. */
@@ -190,4 +208,48 @@ int xbox_InputKeyboardPoll(XBOX_INPUT_STATE *out)
         return 0;
     xbox_InputKeyboardState(out);
     return 1;
+}
+
+void xbox_InputTextSetActive(int on)
+{
+    on = on != 0;
+    if (on == s_text_active)
+        return;
+    /* Keys held across the switch are released: they were pressed for the
+     * other side. Characters typed before it are stale. */
+    xbox_InputKeysClear();
+    if (on)
+        s_text_tail = s_text_head;
+    TEXT_FENCE();
+    s_text_active = on;
+}
+
+int xbox_InputTextActive(void)
+{
+    return s_text_active;
+}
+
+void xbox_InputTextPush(int ch)
+{
+    unsigned head = s_text_head, next = (head + 1u) % TEXT_QUEUE;
+
+    if (!s_text_active || ch <= 0 || ch > 255 || next == s_text_tail)
+        return;
+    s_text_buf[head] = (unsigned char)ch;
+    TEXT_FENCE();
+    s_text_head = next;
+}
+
+int xbox_InputTextPop(void)
+{
+    unsigned tail = s_text_tail;
+    int ch;
+
+    if (tail == s_text_head)
+        return -1;
+    TEXT_FENCE();
+    ch = s_text_buf[tail];
+    TEXT_FENCE();
+    s_text_tail = (tail + 1u) % TEXT_QUEUE;
+    return ch;
 }

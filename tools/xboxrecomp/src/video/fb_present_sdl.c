@@ -802,12 +802,15 @@ int xbox_HostWindowMain(int (*guest_main)(void))
                 } else if (ev.type == SDL_MOUSEWHEEL) {
                     if (!overlay_is_open() && ev.wheel.y != 0)
                         mkb_feed_wheel(ev.wheel.y);
+                } else if (ev.type == SDL_TEXTINPUT && overlay_is_open()) {
+                    /* typed into the overlay, not the game */
                 } else {
                     xbox_InputSdlEvent(&ev);
                 }
             } while (SDL_PollEvent(&ev));
             xbox_FramebufferWindowUnlockOverlay();
         }
+        xbox_InputSdlTextSync();
 
         /* Sync relative mouse lock on the owning SDL main thread. */
         {

@@ -121,6 +121,25 @@ void xbox_InputKeyboardBindings(struct InputBindings *b);
  * xbox_InputKeyboardState(). */
 int  xbox_InputKeyboardPoll(XBOX_INPUT_STATE *out);
 
+/* Text entry, for a title's own text field; the title's side says when one
+ * is up (BF2: bf2_recomp/src/text_entry.c).
+ *
+ * While it is active the window queues what is typed instead of driving the
+ * pad with it: printable ASCII as itself, Enter as 10, Backspace as 8. The
+ * key map then drives only the arrows (d-pad) and Escape (B, to back out),
+ * and the mouse-and-keyboard layer stands down, so typing a W does not also
+ * move the cursor. Turning it on or off releases every key, so the Enter
+ * that finished the text is not START on the next screen as well.
+ *
+ * Writers: the title's side (active, and popping) and the window (pushing),
+ * one thread each. */
+void xbox_InputTextSetActive(int on);
+int  xbox_InputTextActive(void);
+/* Queue one character; dropped unless active, or if the queue is full. */
+void xbox_InputTextPush(int ch);
+/* The next queued character, or -1. */
+int  xbox_InputTextPop(void);
+
 /* The map, row by row (tests, and the table in README.md). */
 enum { XBOX_KEY_BUTTON, XBOX_KEY_ANALOG, XBOX_KEY_AXIS };
 enum { XBOX_KEY_LX, XBOX_KEY_LY, XBOX_KEY_RX, XBOX_KEY_RY };

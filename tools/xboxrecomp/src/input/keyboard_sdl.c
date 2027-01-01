@@ -122,6 +122,18 @@ void xbox_InputSdlInit(void)
     SDL_StopTextInput();
 }
 
+void xbox_InputSdlTextSync(void)
+{
+    int want = xbox_InputTextActive();
+
+    if (want != (SDL_IsTextInputActive() == SDL_TRUE)) {
+        if (want)
+            SDL_StartTextInput();
+        else
+            SDL_StopTextInput();
+    }
+}
+
 /* RECOMP_KEY_TRACE: each key-down as it arrives, the first 40, the same
  * line the GDI window prints. */
 static void trace_down(int vk)
@@ -139,6 +151,15 @@ void xbox_InputSdlEvent(const SDL_Event *ev)
 
     switch (ev->type) {
     case SDL_KEYDOWN:
+        /* Enter and Backspace are characters to a text field (keyboard.h);
+         * Backspace repeats while held, as it does everywhere else. */
+        if (xbox_InputTextActive()) {
+            SDL_Keycode sym = ev->key.keysym.sym;
+            if ((sym == SDLK_RETURN || sym == SDLK_KP_ENTER) && !ev->key.repeat)
+                xbox_InputTextPush(10);
+            else if (sym == SDLK_BACKSPACE)
+                xbox_InputTextPush(8);
+        }
         /* Auto-repeat would only re-set a held key; dropping it keeps the
          * trace to real edges. */
         if (ev->key.repeat)
@@ -170,6 +191,12 @@ void xbox_InputSdlEvent(const SDL_Event *ev)
         vk = xbox_InputSdlKeyToSideVk(ev->key.keysym.sym);
         if (vk)
             xbox_InputKeySet(vk, 0);
+        return;
+    case SDL_TEXTINPUT:
+        /* UTF-8; the title's fields take ASCII, so anything else is dropped. */
+        for (const unsigned char *p = (const unsigned char *)ev->text.text; *p; p++)
+            if (*p >= 32 && *p < 127)
+                xbox_InputTextPush(*p);
         return;
     case SDL_MOUSEBUTTONDOWN:
     case SDL_MOUSEBUTTONUP:

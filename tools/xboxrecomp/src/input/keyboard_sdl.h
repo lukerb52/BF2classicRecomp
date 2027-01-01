@@ -22,6 +22,9 @@ int  xbox_InputSdlKeyToSideVk(int sdl_keycode);
 int  xbox_InputSdlButtonToVk(int sdl_button);
 /* Once the window exists: stop SDL's text input. */
 void xbox_InputSdlInit(void);
+/* Each pass of the main loop, on the main thread: SDL's text input on while
+ * the title has a text field up (keyboard.h), off otherwise. */
+void xbox_InputSdlTextSync(void);
 /* Every event of the main loop: keys, mouse buttons, and the window events
  * that release them. Others are ignored. */
 void xbox_InputSdlEvent(const SDL_Event *ev);

@@ -4,6 +4,12 @@ This handoff covers the native Linux x64 OpenGL preview (`v0.1.0-preview.7`), th
 
 ## Current state (`main` and `codex/linux-preview-7`, post-`121f044`)
 
+### Keyboard typing in the on-screen keyboard (uncommitted)
+
+- **What changed:** while BF2's `ifs_vkeyboard` screen is up (profile names, session names, Direct IP, join passwords), the host keyboard types into it. [`text_entry.c`](bf2_recomp/src/text_entry.c) runs at the top of the GUI update `sub_0024E150` (one-line patch in `recomp_0031.c`), finds the viewport showing that screen, and posts each typed character as the engine's own GUI event `KeyDown` (0x20) through `sub_0024F280`. The screen's Lua still has the PC `Input_KeyDown` handler. The first character is preceded by `Misc`, so the default text clears as with the pad. In [`keyboard.c`](tools/xboxrecomp/src/input/keyboard.c), while text entry is on, only the arrows (d-pad) and Escape (B) still act as the pad, and `mkb_input.c` stands down. The SDL window turns SDL text input on for it, and the Win32 window uses `WM_CHAR`. The Xbox game has no text chat; no level file has another text screen.
+- **Verified here (jeeves, 2026-12-31, the owner's disc, headless CPU rasterizer):** on a fresh save, the profile-name screen came up. `RECOMP_TEXT_INJECT='Cody 42X\b'` left the field reading `Cody 42` (frame dump). `Cody 42\n` accepted the name and went on to Select Difficulty. Main CTest **6/6**; `make test` exit 0; `input_keyboard`, `input_keyboard_sdl`, `input_keyboard_map` **1/1** each. `input_sdl_hotplug` fails to link (`mkb_enabled`, `mkb_merge`), with or without this change.
+- **Not yet verified:** real key presses through an SDL window (only the injected queue was run), the Win32 `WM_CHAR` path (not compiled), and non-US layouts.
+
 ### Auto guest pads for split screen (uncommitted, needs live verification)
 
 - **What changed:** `RECOMP_USB_PADS` now defaults to `auto`. The OHCI thread in [`ohci.c`](tools/xboxrecomp/src/usb/ohci.c) asks [`usb_gamepad_host_pads()`](tools/xboxrecomp/src/usb/usb_gamepad.c) every 500 ms, and plugs in guest pads until there is one per host controller, up to four. Controllers connected later arrive too. They land on root ports 3, 4, 1, 2, which XAPI numbers as players 1 to 4. Guest pad *n* is host pad *n*, and the keyboard stays on pad 0. A number (`1` is the old behaviour) turns auto off. Pads are never unplugged.

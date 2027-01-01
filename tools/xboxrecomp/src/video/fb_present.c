@@ -497,6 +497,18 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         /* System keys still go to Windows, or Alt+F4 stops closing us. */
         return m == WM_SYSKEYDOWN ? DefWindowProcA(h, m, w, l) : 0;
 
+    case WM_CHAR:
+        /* Typed text, while the title has a text field up (keyboard.h).
+         * Enter arrives as '\r' and Backspace as 8, repeating while held. */
+        if (xbox_InputTextActive() && !overlay_is_open()) {
+            if (w == '\r')
+                xbox_InputTextPush(10);
+            else if (w == 8 || (w >= 32 && w < 127))
+                xbox_InputTextPush((int)w);
+            return 0;
+        }
+        break;
+
     case WM_KEYUP:
     case WM_SYSKEYUP:
         xbox_InputKeySet((int)w, 0);

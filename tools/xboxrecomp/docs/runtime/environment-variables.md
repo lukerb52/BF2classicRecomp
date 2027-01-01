@@ -160,6 +160,8 @@ See [xbox_input](../../src/input/README.md).
 | `RECOMP_MKB` | off | Keyboard-and-mouse layer; tuned by `RECOMP_MKB_SENS`, `_DZ`, `_ACC`, `_FULL`, `_INVERT_Y`, `_SWAP_STICKS` or an `RECOMP_MKB_INI` file. | `mkb_input.c` |
 | `RECOMP_KEY_TRACE` | off | Prints the first 40 key-downs. | `keyboard_sdl.c`, `fb_present.c` |
 | `RECOMP_INPUT_DIAG` | off | Reports whether the input chain is wired. | `usb_gamepad.c` |
+| `RECOMP_TEXT_INPUT` | on | BF2: typing goes into the on-screen keyboard while it is up (the keys stop driving the pad there). `0` turns it off. | `bf2_recomp/src/text_entry.c`, `keyboard.c` |
+| `RECOMP_TEXT_TRACE`, `RECOMP_TEXT_INJECT=<text>` | off | BF2: print each posted character; type `<text>` (`\n` Enter, `\b` Backspace) into each keyboard screen a second after it opens. | `bf2_recomp/src/text_entry.c` |
 | `RECOMP_RUMBLE` | on | `0` turns rumble off. | `ohci.c` |
 | `RECOMP_USB` | off | Enables the USB controller model. | `ohci.c` |
 | `RECOMP_USB_PADS=auto\|1..4` | auto | Number of pads plugged. `auto` plugs one per host controller (at least 1), including controllers connected later; a number fixes it (`1` is the old default). | `ohci.c` |

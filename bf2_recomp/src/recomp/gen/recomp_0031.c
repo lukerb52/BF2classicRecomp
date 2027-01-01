@@ -11551,6 +11551,9 @@ loc_0024E134: ;
  * CC: cdecl, 0 params, returns int_or_void
  * Frame: fpo_leaf
  */
+/* Hand-patched: typed text reaches the on-screen keyboard (text_entry.c). */
+extern void bf2_text_entry_frame(void);
+
 void sub_0024E150(void)
 {
     uint32_t ebp = 0;
@@ -11563,6 +11566,7 @@ void sub_0024E150(void)
     ebp = g_seh_ebp; /* fpo_leaf: inherit caller's frame */
 
 loc_0024E150: ;
+    bf2_text_entry_frame(); /* hand patch: post typed text as GUI KeyDown */
     eax = MEM32(0x52FDCC);
     _fb = (uint32_t)(0xC) & 0xFFFFFFFFu; _fbs = (int32_t)(int32_t)(_fb); /* sub source, before the write */
     _cf = (int)((uint32_t)(esp) < (uint32_t)(0xC));

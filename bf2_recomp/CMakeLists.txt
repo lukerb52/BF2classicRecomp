@@ -33,6 +33,7 @@ set(GAME_SOURCES
     src/display_mode.c
     src/game_setup.c
     src/recomp_manual.c
+    src/text_entry.c
     src/widescreen.c
     src/xnet_hle.c
     src/xnet_hle_guest.c

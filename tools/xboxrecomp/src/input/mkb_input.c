@@ -542,6 +542,13 @@ int mkb_merge(DWORD dwPort, XBOX_INPUT_STATE *pState)
         MKB_ATOMIC_XCHG(&s_mouse_btn, 0);
         return 0;
     }
+    /* Text gate: while the title has a text field up the keys type
+     * (keyboard.h), and none of them is a button. */
+    if (xbox_InputTextActive()) {
+        mkb_manage_cursor(0);
+        mkb_keys_clear();
+        return 0;
+    }
     mkb_manage_cursor(1);
 
     dx    = MKB_ATOMIC_XCHG(&s_dx, 0);
