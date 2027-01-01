@@ -45,4 +45,8 @@ int usb_gamepad_configured(int pad);
  * XInput pad n and by pad-script steps prefixed "p<n+1>-". */
 #define USB_GAMEPAD_MAX 4
 
+/* How many pads the host has: one past the highest host pad that answers,
+ * at least 1. RECOMP_USB_PADS=auto plugs in this many. */
+int usb_gamepad_host_pads(void);
+
 #endif /* XBOX_USB_GAMEPAD_H */

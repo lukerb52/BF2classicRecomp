@@ -4,6 +4,12 @@ This handoff covers the native Linux x64 OpenGL preview (`v0.1.0-preview.7`), th
 
 ## Current state (`main` and `codex/linux-preview-7`, post-`121f044`)
 
+### Auto guest pads for split screen (uncommitted, needs live verification)
+
+- **What changed:** `RECOMP_USB_PADS` now defaults to `auto`. The OHCI thread in [`ohci.c`](tools/xboxrecomp/src/usb/ohci.c) asks [`usb_gamepad_host_pads()`](tools/xboxrecomp/src/usb/usb_gamepad.c) every 500 ms, and plugs in guest pads until there is one per host controller, up to four. Controllers connected later arrive too. They land on root ports 3, 4, 1, 2, which XAPI numbers as players 1 to 4. Guest pad *n* is host pad *n*, and the keyboard stays on pad 0. A number (`1` is the old behaviour) turns auto off. Pads are never unplugged.
+- **Verified here (Artix, 2026-12-31):** the CMake GL build and CTest **6/6**; `make` and `make test` (exit 0); `usb_ohci_posix` **1/1**.
+- **Not yet verified:** any run with real controllers, whether the split-screen button enables with two or more, and three- or four-player play. The Windows XInput path wasn't compiled.
+
 ### 0. True widescreen and live internal resolution (uncommitted, needs live verification)
 
 - **What changed:** The title's 640x480 surface is now rendered at the host aspect instead of anamorphically, so nothing is stretched after rendering. [`display_mode.c`](bf2_recomp/src/display_mode.c) resolves the aspect (`auto` = window/screen shape, or a fixed ratio), the internal size and the letterbox viewport for both renderers. [`widescreen.c`](bf2_recomp/src/widescreen.c) feeds the title's own widescreen math. The renderer-init store of the view ratio at `0x00B6BEB8` (9/16 or 3/4) and the per-frame HUD-factor store at `0x004AC520` (3/4) are hand-patched in [`recomp_0038.c`](bf2_recomp/src/recomp/gen/recomp_0038.c) to call it, the same way `recomp_0082.c` is patched. Every other widescreen path in the title derives from `0x00B6BEB8`: FOV via `sub_00064E40`, and the screen/world conversions `sub_001D8D30`, `sub_001E75F0` and `sub_00025EA0`. At 16:9 the values are bit-identical to the console's. 21:9 gives 3/7 and 4/7.

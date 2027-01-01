@@ -38,8 +38,8 @@ screen and content, the PC version's mods and controls, and Battlefront
 
 - **Upstream fixes.** `master` lacks upstream v0.1.4.
 - **Reproducibility.** The lifted code can't be regenerated from the repo.
-- **Split screen.** The guest sees one controller, so the menu's split-screen
-  option stays dimmed.
+- **Split screen.** The guest now gets a pad per host controller, but nobody
+  has played split screen in this port yet (Track E).
 - **Content.** PC `.lvl` files don't load, and no addon has been shown to load.
 - **Battlefront (2004).** Not supported.
 - **Releases.** The Windows updater still pulls upstream's releases.
@@ -475,20 +475,23 @@ What's known:
 - **In this port:**
   - The viewport count is at `0x004AAB58`. `sub_0004E640` sets it, clamped to
     1–4; it is probably `ScriptCB_SetSplitscreen`.
-  - The guest gets one controller by default, which is why the split button is
-    dimmed.
+  - The runtime plugs in one guest pad per host controller (up to four,
+    `RECOMP_USB_PADS=auto`, the default), including controllers connected
+    later. With one controller the split button stays dimmed. Before this the
+    guest always got one pad; `RECOMP_USB_PADS=1` brings that back.
   - Keyboard and mouse always belong to player 1.
 
 Items:
 
 - [ ] **E1 Four local players.**
-  - **First step, possible today:** with two or more controllers connected, add
-    `RECOMP_USB_PADS=2` (up to `4`) to `bf2_recomp.ini` and record what
-    happens. Nobody has tried it.
-  - Then plug in a guest pad for each host controller automatically.
+  - **Done, untested in game:** a guest pad for each host controller, hot
+    plug-in included (`usb_gamepad_host_pads()`, polled by the `ohci.c`
+    thread). Next, record what the menus and a four-player match do.
+  - Unplugging isn't modelled: a guest pad whose host controller goes away
+    stays plugged and reports nothing pressed.
   - Assign controllers and keyboard/mouse to players from the overlay and the
     INI.
-  - Support plugging and unplugging while the game runs.
+  - Support unplugging while the game runs.
   - Native input (B1) makes this simpler, but it can be built on the OHCI model.
 - [ ] **E2 The console's split screen, done right.** Play every stock split
   mode and fix what breaks. Known risks:

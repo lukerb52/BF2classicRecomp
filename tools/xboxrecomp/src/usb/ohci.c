@@ -188,6 +188,7 @@ static int s_device_hc;
  * 1-4). Which slot XAPI gives a pad is decided by its port: see OHCI_PORTS. */
 static unsigned s_ndp = OHCI_PORTS;
 static int s_npads = 1;          /* RECOMP_USB_PADS */
+static int s_auto_pads = 1;      /* RECOMP_USB_PADS unset or "auto": follow the host */
 static int s_enabled;
 static int s_trace;
 
@@ -1130,7 +1131,19 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
         /* More pads, one at a time: each arrives after the previous one is
          * configured, on the next port, so the driver enumerates them in
          * turn and there is only ever one device at the default address.
-         * RECOMP_USB_PADS sets how many (1-4). */
+         * RECOMP_USB_PADS sets how many (1-4); by default ("auto") it is one
+         * per host controller, checked every half second so a controller
+         * connected later arrives too. Pads are never unplugged: a guest pad
+         * whose host pad goes away reports nothing pressed. */
+        if (plugged && s_auto_pads) {
+            static unsigned probe_ticks;
+            if (++probe_ticks >= 500u / OHCI_TICK_MS) {
+                int n = usb_gamepad_host_pads();
+                probe_ticks = 0;
+                if (n > (int)s_ndp) n = (int)s_ndp;
+                if (n > s_npads) s_npads = n;
+            }
+        }
         if (plugged && s_plugged_pads < s_npads
             && usb_gamepad_configured(s_plugged_pads - 1)) {
             if (++settle > 50) {                 /* ~1 s after the last */
@@ -1355,9 +1368,9 @@ void xbox_OhciInit(void)
             int n = atoi(ndpspec);
             if (n >= 1 && n <= 4) s_ndp = (unsigned)n;
         }
-        if (padspec) {
+        if (padspec) {                      /* "auto" or junk stays auto */
             int n = atoi(padspec);
-            if (n >= 1 && n <= USB_GAMEPAD_MAX) s_npads = n;
+            if (n >= 1 && n <= USB_GAMEPAD_MAX) { s_npads = n; s_auto_pads = 0; }
         }
         if ((unsigned)s_npads > s_ndp)
             s_ndp = (unsigned)s_npads;      /* a port for every pad */

@@ -221,6 +221,19 @@ int usb_gamepad_control(int pad, const UsbSetup *setup, uint8_t *out, int max)
  * A real controller plugged into the PC drives this emulated one. */
 #include "../input/xinput_xbox.h"
 
+int usb_gamepad_host_pads(void)
+{
+    XBOX_INPUT_STATE probe;
+    int n;
+
+    /* Pad 0 is always there (it also carries the keyboard), so only host
+     * pads 1-3 are asked. */
+    for (n = USB_GAMEPAD_MAX - 1; n > 0; n--)
+        if (xbox_InputGetState((DWORD)n, &probe) == 0)
+            return n + 1;
+    return 1;
+}
+
 /*
  * The Xbox report is 20 bytes and fixed:
  *
